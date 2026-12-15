@@ -181,6 +181,13 @@ Consequences to keep in mind when changing search code:
   wall). A minority of load failures with 0 results still returns `None`;
   a minority alongside partial results still returns those results; both
   log exactly one summary warning naming the counts.
+- Google sells tickets only `MAX_DAYS_AHEAD` (330) days out; past that the page
+  has no `ds:1` blob and Explore answers error 3. `latest_searchable_date()`
+  (UTC today + 331, one day of timezone slack, the mirror of
+  `earliest_searchable_date()`) rejects such dates in `FlightSegment` and
+  `ExploreSearchFilters`, and a date sweep skips beyond-window dates (or
+  returns) without a request — they never reach the circuit breaker — and
+  warns once with the count.
 - ~1 page in 60 arrives HTTP 200 with no usable `ds:1` blob. `fetch_payload` in
   `fli/search/_tfs.py` is the single fetch path for both flights and dates and
   retries exactly that case (`PAGE_FETCH_ATTEMPTS`, `PAGE_RETRY_BACKOFF`);

@@ -36,7 +36,7 @@ def _isolated_tmp_log_dir(monkeypatch, tmp_path):
 
 # The CLI invocations below pass fixed travel dates; pin the models' clock so
 # they stay in the future no matter when the suite runs.
-PINNED_TODAY = "2026-01-01"
+PINNED_TODAY = "2026-09-01"
 
 
 @pytest.fixture(autouse=True)

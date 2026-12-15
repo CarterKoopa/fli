@@ -15,7 +15,12 @@ from pydantic import BaseModel
 
 from fli.core import extract_currency_from_price_token
 from fli.models import DateSearchFilters, FlightResult, PassengerInfo
-from fli.models.google_flights.base import TripType, earliest_searchable_date
+from fli.models.google_flights.base import (
+    MAX_DAYS_AHEAD,
+    TripType,
+    earliest_searchable_date,
+    latest_searchable_date,
+)
 from fli.search._concurrency import parallel_map
 from fli.search._decoders import parse_flight_row
 from fli.search._tfs import (
@@ -168,6 +173,9 @@ class _DateOutcome(NamedTuple):
             window filter removed every row — a different cause, so the two
             must not be conflated when deciding whether to blame a sparse
             passenger mix.
+        beyond_window: ``True`` for dates skipped because they (or the
+            round trip's return) fall past Google Flights' booking window,
+            so the sweep can say how many it left out.
 
     """  # noqa: D413
 
@@ -176,6 +184,7 @@ class _DateOutcome(NamedTuple):
     error: BaseException | None = None
     attempted: bool = True
     rows_before_filters: int | None = None
+    beyond_window: bool = False
 
 
 def _reasons(failed: list[_DateOutcome]) -> list[str]:
@@ -348,6 +357,15 @@ class SearchDates:
             ),
             tasks,
         )
+        beyond_window = sum(1 for o in outcomes if o.beyond_window)
+        if beyond_window:
+            logger.warning(
+                "Skipped %d of %d dates beyond Google Flights' booking window "
+                "(tickets are only sold about %d days ahead)",
+                beyond_window,
+                len(tasks),
+                MAX_DAYS_AHEAD,
+            )
         result = self._collect(outcomes, len(tasks), skipped=health.skipped)
         self._sparse_passenger_mix = self._warn_if_sparse_passenger_mix(
             outcomes, result, filters.passenger_info
@@ -647,6 +665,13 @@ class SearchDates:
         # dropped here.
         if day.date() < earliest_searchable_date():
             return _DateOutcome(attempted=False)
+
+        # Past the booking window Google serves a page with no payload, which
+        # would read as a blocked client and could trip the circuit breaker
+        # for a range whose in-window dates load fine. Skip without a request;
+        # ``search`` reports the count.
+        if dates[-1].date() > latest_searchable_date():
+            return _DateOutcome(attempted=False, beyond_window=True)
 
         # Nothing in this sweep has loaded and enough dates have failed, so
         # this one will fail too. Skip it rather than spend its retry budget;

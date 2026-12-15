@@ -1059,6 +1059,10 @@ def _execute_date_search(params: DateSearchParams) -> dict[str, Any]:
             duration=params.trip_duration if params.is_round_trip else None,
         )
 
+        # ``filters`` holds the range actually searched: the model swaps a
+        # reversed start/end and clamps a stale start to today, so the
+        # response reports that rather than echoing the raw parameters.
+
         # Perform search
         currency = parse_currency(params.currency)
         search_client = SearchDates()
@@ -1075,7 +1079,7 @@ def _execute_date_search(params: DateSearchParams) -> dict[str, Any]:
                 "dates": [],
                 "count": 0,
                 "trip_type": trip_type.name,
-                "date_range": f"{params.start_date} to {params.end_date}",
+                "date_range": f"{filters.from_date} to {filters.to_date}",
             }
 
         if params.sort_by_price:
@@ -1093,7 +1097,7 @@ def _execute_date_search(params: DateSearchParams) -> dict[str, Any]:
             "dates": date_results,
             "count": len(date_results),
             "trip_type": trip_type.name,
-            "date_range": f"{params.start_date} to {params.end_date}",
+            "date_range": f"{filters.from_date} to {filters.to_date}",
             "duration": params.trip_duration if params.is_round_trip else None,
         }
 

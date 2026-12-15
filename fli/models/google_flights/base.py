@@ -52,6 +52,35 @@ def earliest_searchable_date() -> date:
     return utc_today() - timedelta(days=1)
 
 
+# How far ahead Google Flights sells tickets. Past this the search page comes
+# back with no ``ds:1`` payload at all and Explore answers error 3, neither of
+# which says why (measured 2026-11-24: today + 330 days returned 33 JFK-LAX
+# rows, today + 331 returned none).
+MAX_DAYS_AHEAD = 330
+
+
+def latest_searchable_date() -> date:
+    """Return the latest date Google Flights can still be searched for.
+
+    The mirror of :func:`earliest_searchable_date`, with the same one day of
+    slack and for the same reason: the booking window is counted in some
+    local timezone this library cannot know, so a UTC-anchored bound has to
+    err towards letting a borderline date through. A date one day past the
+    window reaches Google and fails there — a better failure than refusing a
+    valid search.
+    """
+    return utc_today() + timedelta(days=MAX_DAYS_AHEAD + 1)
+
+
+def beyond_booking_window_message(day: date | str) -> str:
+    """Explain a date that is past Google Flights' booking window."""
+    last_day = utc_today() + timedelta(days=MAX_DAYS_AHEAD)
+    return (
+        f"{day} is beyond Google Flights' booking window: tickets are only sold "
+        f"about {MAX_DAYS_AHEAD} days ahead (through {last_day})"
+    )
+
+
 class SeatType(Enum):
     """Available cabin classes for flights."""
 
@@ -484,10 +513,12 @@ class FlightSegment(BaseModel):
     @field_validator("travel_date")
     @classmethod
     def validate_travel_date(cls, v: str) -> str:
-        """Validate that the travel date is not in the past."""
+        """Validate that the travel date is neither past nor beyond the booking window."""
         travel_date = datetime.strptime(v, "%Y-%m-%d").date()
         if travel_date < earliest_searchable_date():
             raise ValueError("Travel date cannot be in the past")
+        if travel_date > latest_searchable_date():
+            raise ValueError(beyond_booking_window_message(v))
         return v
 
     @model_validator(mode="after")

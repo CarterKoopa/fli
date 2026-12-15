@@ -46,7 +46,9 @@ from fli.models.google_flights.base import (
     PriceLimit,
     SeatType,
     TripType,
+    beyond_booking_window_message,
     earliest_searchable_date,
+    latest_searchable_date,
 )
 
 # Prefixes of Google knowledge-graph ids ("mids"), the identifiers Explore
@@ -172,7 +174,7 @@ class ExploreSearchFilters(BaseModel):
     @field_validator("departure_date")
     @classmethod
     def validate_departure_date(cls, v: str) -> str:
-        """Ensure the departure date is well-formed and not in the past.
+        """Ensure the departure date is well-formed and inside the booking window.
 
         Anchored on :func:`earliest_searchable_date`, like every other date
         check in the package, so a same-day search west of UTC late in the
@@ -181,6 +183,8 @@ class ExploreSearchFilters(BaseModel):
         parsed = datetime.strptime(v, "%Y-%m-%d").date()
         if parsed < earliest_searchable_date():
             raise ValueError("Departure date cannot be in the past")
+        if parsed > latest_searchable_date():
+            raise ValueError(beyond_booking_window_message(v))
         return v
 
     @field_validator("trip_length_window")
