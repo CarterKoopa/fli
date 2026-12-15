@@ -575,7 +575,9 @@ def display_date_results(
 
     # Render sparkline chart
     plt.clear_figure()
-    plt.plot(prices, marker="braille")
+    # Explicit 0-based x: plotext numbers a bare ``plot(y)`` from 1, which put
+    # each date label under the next day's price and dropped the first label.
+    plt.plot(list(range(len(prices))), prices, marker="braille")
     plt.title("Price Trend")
     plt.xlabel("Date")
     plt.ylabel(format_price_axis_label(date.currency or default_currency for date in sorted_dates))

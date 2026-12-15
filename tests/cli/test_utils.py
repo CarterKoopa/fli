@@ -588,3 +588,15 @@ def test_format_airport_does_not_repeat_the_disambiguation_code():
 
     assert format_airport(Airport.OKA) == "OKA (Naha Airport)"
     assert format_airport(Airport.JFK).startswith("JFK (John F Kennedy")
+
+
+def test_date_chart_labels_line_up_with_their_prices():
+    """Each x tick must sit on its own date's point (plotext numbers a bare y from 1)."""
+    import plotext as plt
+
+    dates = [DatePrice(date=(datetime(2026, 12, day),), price=100.0 + day) for day in (1, 2, 3)]
+    with patch.object(plt, "show"):
+        _capture_date_display(dates, TripType.ONE_WAY)
+        rendered = plt.build()
+    tick_row = next(line for line in rendered.splitlines() if "12/02" in line)
+    assert "12/01" in tick_row, "the first date's label must be drawn"
