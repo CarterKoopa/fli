@@ -18,7 +18,7 @@ flights, find the best deals, and filter results with ease.
 ## MCP Server
 
 ```bash
-pipx install flights
+pipx install 'flights[mcp]'  # the [mcp] extra pulls in the server's dependencies
 
 # Run the MCP server on STDIO
 fli-mcp

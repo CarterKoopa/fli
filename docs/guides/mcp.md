@@ -6,10 +6,10 @@ This project exposes flight search tools via a FastMCP server. You can run it ov
 
 ```bash
 # Install with pipx (recommended)
-pipx install flights
+pipx install 'flights[mcp]'
 
 # Or with pip
-pip install flights
+pip install 'flights[mcp]'
 ```
 
 ## Running the Server
