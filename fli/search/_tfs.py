@@ -39,6 +39,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from fli.models.google_flights.base import TripType
+from fli.search import _pacing
 from fli.search._proto import (
     MAX_PRICED_CHECKED_BAGS,
     LegSpec,
@@ -46,7 +47,7 @@ from fli.search._proto import (
     encode_tfs_segment,
     passenger_codes,
 )
-from fli.search.exceptions import SearchRejectedError, SearchUnsupportedError
+from fli.search.exceptions import SearchHTTPError, SearchRejectedError, SearchUnsupportedError
 
 if TYPE_CHECKING:
     from fli.models import FlightResult
@@ -338,6 +339,10 @@ def fetch_payload(client: Any, url: str) -> Any | None:
         caller decides whether that is fatal.
 
     """
+    cached = _parse_payload(_pacing.cache.get(url))
+    if cached is not None:
+        return cached
+
     reasons: list[str | None] = []
     # Whether a later attempt actually ran on cookies reset after a
     # "Verifying..." page: a client without the hook never gets fresh ones.
@@ -346,16 +351,43 @@ def fetch_payload(client: Any, url: str) -> Any | None:
     error_code = None
     for attempt in range(PAGE_FETCH_ATTEMPTS):
         retried_with_fresh_cookies = retried_with_fresh_cookies or reset_pending
-        response = client.get(url, impersonate="chrome", allow_redirects=True)
+        governor = _pacing.governor
+        try:
+            governor.acquire()
+        except _pacing.PagesRefusedError as paused:
+            raise SearchRejectedError(
+                13,
+                hint=(
+                    "Google has refused several searches from this machine in a row, so "
+                    f"fli has paused searches for {paused.retry_in:.0f}s rather than "
+                    "prolong it. Try again after that."
+                ),
+                retryable=True,
+            ) from paused
+        try:
+            response = client.get(url, impersonate="chrome", allow_redirects=True)
+        except SearchHTTPError as exc:
+            if exc.status_code == 429:
+                governor.record_refusal()
+            raise
+        finally:
+            governor.release()
         response.raise_for_status()
-        payload = extract_payload(response.text)
+        text = _payload_text(response.text)
+        payload = _parse_payload(text)
         if payload is not None:
+            governor.record_success()
+            _pacing.cache.put(url, text)
             if attempt:
                 logger.info("Search page carried ds:1 on attempt %d", attempt + 1)
             return payload
         reason = _blocked_page_reason(response)
         reasons.append(reason)
         error_code = extract_page_error(response.text)
+        # Both shapes are Google pushing back on this client: they slow the
+        # governor down like an HTTP 429.
+        if error_code is not None or reason == _VERIFICATION:
+            governor.record_refusal()
         if reason == _UNSUPPORTED_REDIRECT:
             break
         if reason == _VERIFICATION:

@@ -142,3 +142,22 @@ def _offline_fare_reprices_and_no_retry_pauses(request, monkeypatch):
     monkeypatch.setattr(SearchFlights, "fetch_page", lambda self, *a, **k: None)
     monkeypatch.setattr(dates_module, "_sleep", lambda _: None)
     monkeypatch.setattr(fares_module, "_sleep", lambda _: None)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_page_pacing(request):
+    """Give every test its own page governor and cache.
+
+    Offline tests get neither pacing (it would sleep in real time) nor a
+    cache (a page one test served would leak into the next test that builds
+    the same URL). Live tests keep the real defaults, so the live suite
+    paces itself the way a user's process does.
+    """
+    from fli.search import _pacing
+
+    if request.node.get_closest_marker("live") is None:
+        _pacing.reset(rate=0, cache_ttl=0)
+    else:
+        _pacing.reset()
+    yield
+    _pacing.reset()

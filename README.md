@@ -229,10 +229,14 @@ What that means in practice:
   fetching.
 * **Google sometimes answers a search page with an error (code 13) instead of
   results**, in clusters, more often after many searches from one IP in a short
-  time. fli retries with a longer backoff and then reports a retryable
-  `rejected_error`; a round trip keeps the pairings that loaded, and a date
-  search retries failed dates once and lists any it still could not price in
-  `skipped_dates`.
+  time. To stay under that, fli lets a single search's pages go out at once but
+  paces sustained traffic (a burst of 30 pages, then 1.5 per second:
+  `FLI_PAGE_BURST`, `FLI_PAGE_RATE`), slows down further when pages are refused, pauses for a
+  cooldown after several refusals in a row rather than prolong them, and reuses
+  pages fetched in the last 10 minutes (`FLI_PAGE_CACHE_TTL`, seconds; `0`
+  turns it off). A refused search reports a retryable `rejected_error`; a round
+  trip keeps the pairings that loaded, and a date search retries failed dates
+  once and lists any it still could not price in `skipped_dates`.
 * **Fare class and bag fees are derived, not fetched.** Google returns them
   only through the gated booking call, so `search_flights` (with
   `fare_details`, on by default) re-runs the search with the page's own

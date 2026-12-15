@@ -82,7 +82,8 @@ uv run mkdocs build         # Build static docs
    - Used by both CLI and MCP for consistent parameter handling
 
 2. **Client Layer** (`fli/search/client.py`)
-   - Rate-limited HTTP client (10 req/sec) using curl-cffi for browser impersonation
+   - Rate-limited HTTP client (10 req/sec) using curl-cffi for browser impersonation;
+     search pages are additionally paced by `fli/search/_pacing.py` (see "Search transport")
    - Automatic retries with exponential backoff
    - Session management for Google Flights API communication
 
@@ -242,6 +243,27 @@ Consequences to keep in mind when changing search code:
   runs before the next attempt. A redirect to `/travel/flights/unsupported` is
   not retried. When every attempt fails on the same known shape (or the page
   redirects to `/unsupported`), one warning names it.
+- **Page pacing and cache** (`fli/search/_pacing.py`, used only by
+  `fetch_payload`). Pages are 2-3.5 MB each and fare details multiply them, so
+  the per-request 10/s limit is far above what Google tolerates from one IP.
+  `PageGovernor` is a token bucket over page fetches: a burst of
+  `FLI_PAGE_BURST` (30) pages at once, then `FLI_PAGE_RATE` (1.5/s; 0
+  disables), at most `MAX_CONCURRENT_PAGES` = 6 in flight — one search, even
+  a round trip with fare details, fits the burst; long sweeps and repeated
+  heavy use are what get slowed. Refusals (error-13 pages, "Verifying..."
+  redirects, HTTP 429) are
+  partly background noise that page retries absorb (2026-11-24: 1 in 20
+  spaced pages, 3 in 20 sent ten at once), so only a refusal share above
+  `SLOW_DOWN_ABOVE` (40%) of the last 20 pages empties the bucket and halves
+  the rate — at most once per `ADJUST_EVERY` (10 s), floor 0.5/s — and it
+  recovers below 20%. Halving on every refusal made a 61-date sweep take
+  147 s instead of ~21 s with no fewer refusals. After
+  `BLOCK_AFTER` refusals in a row stops sending for a cooldown (30 s,
+  doubling to 5 min), failing fast with a retryable `SearchRejectedError`
+  that names the wait. `PageCache` reuses a page's `ds:1` JSON text for
+  `FLI_PAGE_CACHE_TTL` seconds (default 600; 0 disables) — only good pages
+  are cached. Both are process-wide; `tests/conftest.py` resets them per
+  test (off for offline tests, defaults for live ones).
 - `FLI_SOCS_COOKIE` overrides the pre-accepted `SOCS` consent cookie the client
   sends so EU/EEA IPs skip Google's consent interstitial; set it empty to send
   no cookie.
