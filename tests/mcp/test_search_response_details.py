@@ -255,3 +255,115 @@ def test_one_way_compact_line_has_no_return(monkeypatch, compact):
     if compact:
         assert flight["outbound"].endswith("| 6h15 | nonstop")
         assert "return" not in flight
+
+
+class TestSeparateTickets:
+    def _fake_with_one_ways(self, monkeypatch, round_trips, outbound, back):
+        calls = {"one_way": 0}
+
+        class Fake:
+            price_insights = INSIGHTS
+            sparse_passenger_mix = False
+            unexpanded_outbounds = 0
+            baggage_policies = {}
+
+            def search(self, filters, top_n=5, **kwargs):
+                if len(filters.flight_segments) == 2:
+                    return round_trips
+                calls["one_way"] += 1
+                origin = filters.flight_segments[0].departure_airport[0][0]
+                return outbound if origin == Airport.JFK else back
+
+            def fetch_page(self, filters, **kwargs):
+                return None
+
+            def build_flight_booking_url(self, flight, **kwargs):
+                first = flight[0] if isinstance(flight, tuple) else flight
+                number = first.legs[0].flight_number
+                return f"https://www.google.com/travel/flights/booking?tfs={number}"
+
+        monkeypatch.setattr("fli.mcp.server.SearchFlights", Fake)
+        return calls
+
+    def test_cheapest_one_way_pairings_are_added_and_labeled(self, monkeypatch):
+        calls = self._fake_with_one_ways(
+            monkeypatch,
+            [(_flight(Airline.DL, "1", 300), _back(Airline.DL, "2", 420))],
+            [_flight(Airline.WN, "394", 150), _flight(Airline.DL, "5", 190)],
+            [_back(Airline.DL, "499", 180), _back(Airline.UA, "7", 260)],
+        )
+        result = _execute_flight_search(_rt(separate_tickets=True))
+        assert calls["one_way"] == 2
+        first = result["flights"][0]
+        assert first["price"] == 330  # WN394 + DL499, cheaper than the $420 ticket
+        assert first["separate_tickets"] is True and first["mixed_airlines"] is True
+        assert [t["flights"] for t in first["tickets"]] == [["WN394"], ["DL499"]]
+        assert [t["price"] for t in first["tickets"]] == [150, 180]
+        assert first["tickets"][0]["booking_url"].endswith("tfs=394")
+        prices = [f["price"] for f in result["flights"]]
+        assert prices == sorted(prices)
+        assert any("two one-way tickets" in note for note in result["notes"])
+
+    def test_pairs_span_airlines_and_skip_what_a_round_trip_already_beats(self, monkeypatch):
+        self._fake_with_one_ways(
+            monkeypatch,
+            # Frontier both ways as one ticket: $150.
+            [(_flight(Airline.F9, "1", 150), _back(Airline.F9, "2", 150))],
+            # Frontier dominates each direction; only its cheapest counts.
+            [
+                _flight(Airline.F9, "1", 78),
+                _flight(Airline.F9, "3", 80),
+                _flight(Airline.WN, "9", 99),
+            ],
+            [_back(Airline.F9, "2", 78), _back(Airline.F9, "4", 79), _back(Airline.DL, "8", 120)],
+        )
+        result = _execute_flight_search(_rt(separate_tickets=True))
+        separate = [f for f in result["flights"] if f.get("separate_tickets")]
+        pairs = [tuple(t["flights"][0] for t in f["tickets"]) for f in separate]
+        # F9+F9 one-ways ($156) lose to the $150 round-trip ticket and are dropped;
+        # every airline mix is kept, one flight per airline each way.
+        assert ("F91", "F92") not in pairs
+        assert set(pairs) == {("F91", "DL8"), ("WN9", "F92"), ("WN9", "DL8")}
+
+    def test_off_by_default(self, monkeypatch):
+        calls = self._fake_with_one_ways(
+            monkeypatch,
+            [(_flight(Airline.DL, "1", 300), _back(Airline.DL, "2", 420))],
+            [_flight(Airline.WN, "394", 150)],
+            [_back(Airline.DL, "499", 180)],
+        )
+        result = _execute_flight_search(_rt())
+        assert calls["one_way"] == 0
+        assert len(result["flights"]) == 1
+
+    def test_a_failed_direction_just_adds_nothing(self, monkeypatch):
+        self._fake_with_one_ways(
+            monkeypatch,
+            [(_flight(Airline.DL, "1", 300), _back(Airline.DL, "2", 420))],
+            [_flight(Airline.WN, "394", 150)],
+            None,
+        )
+        result = _execute_flight_search(_rt(separate_tickets=True))
+        assert [f["price"] for f in result["flights"]] == [420]
+
+
+class TestInsightsScope:
+    def test_scope_names_route_trip_airlines_and_cabin(self, monkeypatch):
+        _fake(monkeypatch, [(_flight(Airline.DL, "1", 300), _back(Airline.DL, "2", 357))])
+        scope = _execute_flight_search(_rt(airlines=["DL"]))["price_insights"]["scope"]
+        assert scope == {
+            "route": "JFK->LAX",
+            "trip": "round_trip",
+            "departure_date": "2027-01-28",
+            "return_date": "2027-02-04",
+            "airlines": ["DL"],
+            "cabin": "ECONOMY",
+        }
+
+    def test_scope_reports_travellers_and_stops_when_set(self, monkeypatch):
+        _fake(monkeypatch, [(_flight(Airline.DL, "1", 300), _back(Airline.DL, "2", 357))])
+        scope = _execute_flight_search(_rt(passengers=2, max_stops="NON_STOP"))["price_insights"][
+            "scope"
+        ]
+        assert scope["travellers"] == 2
+        assert scope["max_stops"] == "NON_STOP"

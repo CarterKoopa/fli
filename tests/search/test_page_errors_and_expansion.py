@@ -182,3 +182,26 @@ class TestPartialRoundTrips:
         monkeypatch.setattr(SearchFlights, "_fetch_flights", fake_fetch)
         with pytest.raises(SearchParseError):
             SearchFlights().search(self._round_trip(), top_n=2)
+
+
+class TestRobustExtraction:
+    """The ds:1 JSON is decoded in place, so its contents cannot cut it short."""
+
+    def test_data_containing_a_callback_terminator_still_parses(self):
+        page = (
+            "<script>AF_initDataCallback({key: 'ds:1', hash: '9', "
+            'data:[null,["fare note: see terms});", 1]], sideChannel: {}});</script>'
+        )
+        assert extract_payload(page) == [None, ["fare note: see terms});", 1]]
+        assert extract_page_error(page) is None
+
+    def test_an_error_page_mentioning_results_text_is_still_an_error(self):
+        assert extract_payload(ERROR_PAGE) is None
+        assert extract_page_error(ERROR_PAGE) == 13
+
+    def test_other_callbacks_are_ignored(self):
+        page = (
+            "<script>AF_initDataCallback({key: 'ds:0', data:[1], sideChannel: {}});</script>"
+            + GOOD_PAGE
+        )
+        assert extract_payload(page) == [None, None, None, None]

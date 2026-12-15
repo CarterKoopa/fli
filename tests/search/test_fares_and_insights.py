@@ -267,10 +267,36 @@ class TestFetchFareDetails:
         base = [_flight("1227", 173, airline=Airline.UA, carry_on=0)]
         fake = FakeSearch({"carry_on": [_flight("1227", 238, airline=Airline.UA, carry_on=1)]})
         (united,) = fetch_fare_details(_filters(), base, search_factory=fake)
-        # No non-basic price to compare against, so it reads as a separate fee.
-        assert united.carry_on_fee == 65
-        assert united.carry_on_requires_upgrade is False
+        # No non-basic price to compare against: a carry-on price alone cannot
+        # say whether it bought a bag or a better fare, so neither is claimed.
+        assert united.carry_on_fee is None
+        assert united.carry_on_requires_upgrade is None
         assert len(fake.calls) == 3
+
+    def test_a_carry_on_priced_near_the_upgrade_is_the_upgrade(self):
+        """Live: a United pairing's carry-on re-price came out $120, its upgrade $110."""
+        base = [_flight("2348", 300, airline=Airline.UA, carry_on=0)]
+        fake = FakeSearch(
+            {
+                "no_basic": [_flight("2348", 410, airline=Airline.UA)],
+                "carry_on": [_flight("2348", 420, airline=Airline.UA, carry_on=1)],
+            }
+        )
+        (united,) = fetch_fare_details(_filters(), base, search_factory=fake)
+        assert united.carry_on_requires_upgrade is True
+        assert united.carry_on_fee is None
+
+    def test_a_carry_on_clearly_cheaper_than_the_upgrade_is_a_fee(self):
+        base = [_flight("1", 100, airline=Airline.NK, carry_on=0)]
+        fake = FakeSearch(
+            {
+                "no_basic": [_flight("1", 190, airline=Airline.NK)],
+                "carry_on": [_flight("1", 145, airline=Airline.NK, carry_on=1)],
+            }
+        )
+        (spirit,) = fetch_fare_details(_filters(), base, search_factory=fake)
+        assert spirit.carry_on_requires_upgrade is False
+        assert spirit.carry_on_fee == 45
 
     def test_a_bag_google_could_not_price_is_unknown_not_free(self):
         """Frontier: the bag re-price keeps the price and still shows 0 checked bags."""
@@ -284,7 +310,6 @@ class TestFetchFareDetails:
         )
         (detail,) = fetch_fare_details(_filters(), base, search_factory=fake)
         assert detail.checked_bag_fee is None
-        assert detail.carry_on_fee == 40
 
     def test_flight_missing_from_a_variant_is_unknown_not_zero(self):
         fake = FakeSearch({"no_basic": [], "checked_bag": [_flight("999", 300)]})

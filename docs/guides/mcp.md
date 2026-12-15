@@ -100,6 +100,7 @@ Search for flights between two airports on a specific date.
 | `fare_details` | bool | No | true | Add a per-flight `fare` block (basic economy, next fare up, bag fees). Costs up to 4x the page fetches; set false for a faster price-only search |
 | `max_results` | int | No | null | Return at most this many itineraries (1-200) |
 | `compact` | bool | No | auto | One summary line per direction instead of full legs; automatic above ~60 KB |
+| `separate_tickets` | bool | No | false | Round trips: also pair the cheapest one-way ticket per airline each way (e.g. Southwest out, Delta back), labeled `separate_tickets` with a `tickets[]` entry per ticket |
 
 > **Passenger limits:** total travelers (`passengers + children + infants_in_seat +
 > infants_on_lap`) must be between 1 and 9, and `infants_on_lap` cannot exceed
@@ -211,7 +212,12 @@ Other response fields:
   `return`). `compact` forces it either way, and `max_results` caps the list.
 - For fares that don't allow a carry-on, `fare.carry_on_requires_upgrade:
   true` means bringing one costs `upgrade_cost`; `fare.carry_on_fee` is used
-  only when the airline sells the carry-on separately.
+  only when the airline sells the carry-on separately for clearly less. When
+  the next fare up couldn't be priced, neither is given.
+- `price_insights.scope` says which search the panel describes (route, trip,
+  dates, airlines, cabin, stops, travellers). Google's typical range changes
+  with each, so a Delta-only or 2-traveller range differs from an all-airline
+  one-traveller range for the same dates.
 
 Each flight in `flights[]` carries a `booking_url` that deep-links directly to
 that specific flight's booking page on Google Flights (pre-loaded itinerary, no

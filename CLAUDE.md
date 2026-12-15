@@ -145,8 +145,12 @@ Consequences to keep in mind when changing search code:
   expand different outbounds, leaving pairings unmatched) with field 25, a
   checked bag, and (only if some fare lacks one) a carry-on, on a private
   thread pool capped at `MAX_PARALLEL_PAGES` (nesting on the shared pool can
-  deadlock), and diffs each itinerary's price by `itinerary_key`. A fare that
-  forbids carry-ons reports `carry_on_requires_upgrade`, not a fee. A bag fee
+  deadlock), and diffs each itinerary's price by `itinerary_key`. A fare
+  without a carry-on is judged only against the next fare up: a carry-on
+  re-price within `_upgrade_tolerance` (max $15 / 15%) of `upgrade_cost` or
+  above means `carry_on_requires_upgrade` (no fee); clearly cheaper means a
+  separately sold `carry_on_fee`; with no upgrade price, neither is claimed
+  (guessing gave United pairs contradictory answers). A bag fee
   only counts when the re-priced row reports the bag as included
   (`row[4][6]` = [checked, carry-on]); Google leaves fees it doesn't know
   (Frontier) unpriced with the count unchanged, which would otherwise read as
@@ -160,6 +164,16 @@ Consequences to keep in mind when changing search code:
   and `SearchFlights.price_insights` exposes the first page's. It covers every
   flight on the route — fli's client-side filters come after — and has no
   history for multi-passenger searches, whose prices are party totals.
+- MCP `search_flights(separate_tickets=True)` (round trips) also searches each
+  direction one-way, keeps the cheapest flight per airline each way
+  (`_SEPARATE_TICKET_LEGS`), pairs them, drops same-airline pairs a round-trip
+  ticket already beats, and adds the `_SEPARATE_TICKET_PAIRS` cheapest as
+  `separate_tickets` itineraries priced as the sum, with per-ticket `tickets[]`
+  (price, booking link, fare). Google's own round-trip board offers mixed
+  pairings only sometimes.
+- MCP price insights carry a `scope` (route, trip, dates, airlines, cabin,
+  stops, travellers): Google's typical range changes with every one of these,
+  so two panels only compare when their scopes match.
 - A round-trip combo's price is the **return** row's (`itinerary_price`): the
   return page prices each exact pairing ("$344 round trip total") while the
   outbound row is only its cheapest pairing ("from $238"). Combos are re-sorted
@@ -170,6 +184,11 @@ Consequences to keep in mind when changing search code:
   departure windows are applied only after fetching by
   `apply_client_side_filters()` — `has_client_side_filters()` says when, and
   MCP then notes that Google's insights cover flights fli hid.
+- `ds:1` is located by its callback start and decoded with
+  `json.JSONDecoder.raw_decode` (`_tfs._ds1`), never cut out with a regex: the
+  old non-greedy `\{.*?\}\);` stopped at the first `});` inside the data, so
+  such a page read as "no payload" on every retry. What follows the JSON
+  (`sideChannel` vs `errorHasStatus`) tells results from a refusal.
 - **Error-13 pages.** A page can carry `ds:1` as an `ErrorResponse` (code 13,
   `errorHasStatus`) instead of results — Google's server-side search was
   refused. Rare normally, but it clusters and, after a burst from one IP,

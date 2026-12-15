@@ -91,11 +91,13 @@ PAGE_ERROR_BACKOFF = (1.5, 4.0)
 _sleep = time.sleep
 
 # ``AF_initDataCallback({key: 'ds:1', hash: '..', data:[...], sideChannel: {}});``
-_DS_BLOB = re.compile(r"AF_initDataCallback\((\{.*?\})\);", re.S)
-_DS_KEY = re.compile(r"key:\s*'([^']+)'")
-_DS_DATA = re.compile(r"data:(.*?), sideChannel", re.S)
-_DS_ERROR_CODE = re.compile(r"data:\s*\[(\d+),")
-_DS_ERROR_MARKERS = ("errorHasStatus", "ErrorResponse")
+# Where ``ds:1``'s callback starts. Its JSON is then decoded in place (see
+# :func:`_ds1`) rather than cut out with a regex: the old non-greedy match
+# stopped at the first ``});`` in the page, so a page whose data happened to
+# contain that text read as "no payload" on every retry.
+_DS1_START = re.compile(r"AF_initDataCallback\(\{\s*key:\s*'ds:1'")
+_DS1_DATA = re.compile(r"\bdata:\s*")
+_DECODER = json.JSONDecoder()
 
 # Filters with no ``tfs`` encoding and no reliable post-hoc equivalent —
 # the decoded rows don't carry the data needed to apply them locally.
@@ -224,17 +226,37 @@ def page_url(
     return f"{PAGE_URL}?{'&'.join(params)}"
 
 
+def _ds1(html: str) -> tuple[str, Any, str] | None:
+    """Decode the ``ds:1`` callback: ``("results" | "error", data, json_text)``.
+
+    The data is decoded with ``raw_decode`` from where ``data:`` starts, so its
+    end is wherever the JSON actually ends, whatever text it contains. What
+    follows tells results (``, sideChannel: {}``) from a refused search
+    (``, errorHasStatus: true``, data ``[13, null, [ErrorResponse...]]``).
+    """
+    for start in _DS1_START.finditer(html):
+        data = _DS1_DATA.search(html, start.end(), start.end() + 400)
+        if not data:
+            continue
+        try:
+            value, end = _DECODER.raw_decode(html, data.end())
+        except ValueError as exc:
+            # One concise line: this runs per page and per retry, and with no
+            # logging configured a traceback would reach stderr through
+            # ``logging.lastResort``. The traceback stays at DEBUG.
+            logger.warning("ds:1 blob is not valid JSON: %s", exc)
+            logger.debug("ds:1 blob decode failed", exc_info=True)
+            return None
+        tail = html[end : end + 200]
+        kind = "error" if "errorHasStatus" in tail.split("});", 1)[0] else "results"
+        return kind, value, html[data.end() : end]
+    return None
+
+
 def _payload_text(html: str) -> str | None:
     """Return the raw JSON text of the page's ``ds:1`` results, if present."""
-    for match in _DS_BLOB.finditer(html):
-        blob = match.group(1)
-        key = _DS_KEY.search(blob)
-        if not key or key.group(1) != "ds:1":
-            continue
-        data = _DS_DATA.search(blob)
-        if data:
-            return data.group(1)
-    return None
+    found = _ds1(html)
+    return found[2] if found and found[0] == "results" else None
 
 
 def extract_payload(html: str) -> Any | None:
@@ -243,7 +265,8 @@ def extract_payload(html: str) -> Any | None:
     Returns the same structure the RPC used to hand back, so callers can
     keep reading ``payload[2]`` / ``payload[3]`` for flight rows.
     """
-    return _parse_payload(_payload_text(html))
+    found = _ds1(html)
+    return found[1] if found and found[0] == "results" else None
 
 
 def _parse_payload(text: str | None) -> Any | None:
@@ -251,29 +274,17 @@ def _parse_payload(text: str | None) -> Any | None:
         return None
     try:
         return json.loads(text)
-    except (ValueError, json.JSONDecodeError) as exc:
-        # One concise line. This sits on the per-page path, which the retry
-        # below runs up to three times and a date sweep runs once per date —
-        # with no logging configured, `exc_info` here would put hundreds of
-        # full tracebacks on stderr through `logging.lastResort`. The
-        # traceback stays at DEBUG.
-        logger.warning("ds:1 blob is not valid JSON: %s", exc)
-        logger.debug("ds:1 blob decode failed", exc_info=True)
+    except ValueError:
         return None
 
 
 def extract_page_error(html: str) -> int | None:
     """Return the error code ``ds:1`` carries in place of results, if any."""
-    for match in _DS_BLOB.finditer(html):
-        blob = match.group(1)
-        key = _DS_KEY.search(blob)
-        if not key or key.group(1) != "ds:1":
-            continue
-        if _DS_DATA.search(blob) or not any(m in blob for m in _DS_ERROR_MARKERS):
-            return None
-        code = _DS_ERROR_CODE.search(blob)
-        return int(code.group(1)) if code else 0
-    return None
+    found = _ds1(html)
+    if not found or found[0] != "error":
+        return None
+    code = found[1][0] if isinstance(found[1], list) and found[1] else None
+    return code if isinstance(code, int) and not isinstance(code, bool) else 0
 
 
 _VERIFICATION = "verification"
@@ -308,11 +319,9 @@ def _blocked_page_reason(response: Any) -> str | None:
         return _VERIFICATION
     if "/travel/flights/unsupported" in final_path:
         return _UNSUPPORTED_REDIRECT
-    for match in _DS_BLOB.finditer(getattr(response, "text", "") or ""):
-        blob = match.group(1)
-        key = _DS_KEY.search(blob)
-        if key and key.group(1) == "ds:1" and "ErrorResponse" in blob:
-            return _ERROR_RESPONSE
+    found = _ds1(getattr(response, "text", "") or "")
+    if found and (found[0] == "error" or "ErrorResponse" in found[2]):
+        return _ERROR_RESPONSE
     return None
 
 
@@ -373,8 +382,9 @@ def fetch_payload(client: Any, url: str) -> Any | None:
         finally:
             governor.release()
         response.raise_for_status()
-        text = _payload_text(response.text)
-        payload = _parse_payload(text)
+        found = _ds1(response.text)
+        payload = found[1] if found and found[0] == "results" else None
+        text = found[2] if payload is not None else None
         if payload is not None:
             governor.record_success()
             _pacing.cache.put(url, text)
@@ -383,7 +393,7 @@ def fetch_payload(client: Any, url: str) -> Any | None:
             return payload
         reason = _blocked_page_reason(response)
         reasons.append(reason)
-        error_code = extract_page_error(response.text)
+        error_code = extract_page_error(response.text) if found else None
         # Both shapes are Google pushing back on this client: they slow the
         # governor down like an HTTP 429.
         if error_code is not None or reason == _VERIFICATION:

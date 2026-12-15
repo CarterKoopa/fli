@@ -129,6 +129,16 @@ def _difference(other: float | None, base: float | None) -> float | None:
     return max(delta, 0.0)
 
 
+def _upgrade_tolerance(upgrade: float) -> float:
+    """How far below the upgrade a carry-on price still means "upgrade".
+
+    Google prices each re-fetched page on its own, so the cheapest fare with a
+    carry-on and the cheapest non-basic fare can differ by a few dollars for
+    the same pairing (live: $110 vs $120 on a United round trip).
+    """
+    return max(15.0, 0.15 * upgrade)
+
+
 def _includes_carry_on(itinerary: Itinerary) -> bool | None:
     counts = [s.carry_on_bags_included for s in _segments(itinerary)]
     if any(c is None for c in counts):
@@ -294,22 +304,18 @@ def fetch_fare_details(
         carry_on_fee = None
         carry_on_requires_upgrade = None
         if _includes_carry_on(itinerary) is False and "carry_on" in priced:
-            with_carry_on = priced["carry_on"].get(key)
-            carry_on_cost = _difference(with_carry_on, price)
-            if (
-                carry_on_cost is not None
-                and price_without_basic is not None
-                and upgrade is not None
-                and upgrade > _EPSILON
-                and abs(with_carry_on - price_without_basic) <= _EPSILON
-            ):
-                # The fare does not allow a carry-on, so Google moved to the
-                # next fare up: that is the upgrade, not a bag fee.
-                carry_on_requires_upgrade = True
-            else:
-                carry_on_fee = carry_on_cost
-                if carry_on_cost is not None:
+            carry_on_cost = _difference(priced["carry_on"].get(key), price)
+            # Only judged against the next fare up: without it a carry-on
+            # price cannot say whether it bought a bag or a better fare, and
+            # guessing produced contradictory answers for the same airline.
+            if carry_on_cost is not None and upgrade is not None and upgrade > _EPSILON:
+                if carry_on_cost >= upgrade - _upgrade_tolerance(upgrade):
+                    # Google had to move to a fare that allows one.
+                    carry_on_requires_upgrade = True
+                else:
+                    # Cheaper than the upgrade: sold on its own.
                     carry_on_requires_upgrade = False
+                    carry_on_fee = carry_on_cost
 
         details.append(
             FareDetails(
