@@ -471,6 +471,10 @@ class FlightResult(BaseModel):
     primary_airline: Airline | None = None
     primary_airline_name: str | None = None
     booking_token: str | None = None
+    # Bags the fare includes, from the row's ``[4][6]`` = [checked, carry-on]
+    # — the page's "1 carry-on bag included. 0 checked bags included." label.
+    checked_bags_included: NonNegativeInt | None = None
+    carry_on_bags_included: NonNegativeInt | None = None
 
     @property
     def price_unknown(self) -> bool:

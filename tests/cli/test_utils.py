@@ -287,13 +287,18 @@ def test_display_multi_city_three_legs():
 
 
 def test_display_round_trip_price_asymmetric():
-    """When leg prices differ, total should be the outbound price, not the sum."""
-    outbound = _make_flight_result(price=400.0)
-    return_flight = _make_flight_result(price=350.0)
+    """The total is the return row's pairing price, not the outbound's "from" price or a sum.
+
+    On the page an outbound row reads "from $350" (its cheapest pairing) and
+    each return row is that exact pairing's total ("$400 round trip total").
+    """
+    outbound = _make_flight_result(price=350.0)
+    return_flight = _make_flight_result(price=400.0)
 
     output = _capture_display([(outbound, return_flight)])
 
     assert "$400.00" in output
+    assert "$350.00" not in output
     assert "$750.00" not in output
 
 

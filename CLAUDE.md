@@ -131,11 +131,55 @@ page's JavaScript can produce, so the client issues
 
 Consequences to keep in mind when changing search code:
 
-- `emissions`, `bags` and `exclude_basic_economy` have no `tfs` field and no
-  post-hoc equivalent; `unsupported_filters()` names them and the caller warns.
-- Airline include/exclude, price cap, max duration and departure windows are
-  applied after fetching by `apply_client_side_filters()`; stops, cabin,
-  passengers, alliances and layover bounds are encoded into the request.
+- `emissions` has no `tfs` field and no post-hoc equivalent;
+  `unsupported_filters()` names it and the caller warns. Bags (field 13:
+  13.2 carry-ons, 13.3 checked, capped at `MAX_PRICED_CHECKED_BAGS` = 1 because
+  Google prices 2 the same as 1) and `exclude_basic_economy` (field 25) are
+  encoded — captured from the page's Bags filter and "Economy (exclude Basic)"
+  cabin option on 2026-11-24.
+- Fare class and bag fees are **derived**: `fli.search.fares.fetch_fare_details`
+  re-fetches the very pages behind the results (`SearchFlights.fetch_page`:
+  one page one-way; one return page per distinct outbound, outbound selected,
+  for a round trip — re-running the whole search let Google re-rank and
+  expand different outbounds, leaving pairings unmatched) with field 25, a
+  checked bag, and (only if some fare lacks one) a carry-on, on a private
+  thread pool capped at `MAX_PARALLEL_PAGES` (nesting on the shared pool can
+  deadlock), and diffs each itinerary's price by `itinerary_key`. A fare that
+  forbids carry-ons reports `carry_on_requires_upgrade`, not a fee. A bag fee
+  only counts when the re-priced row reports the bag as included
+  (`row[4][6]` = [checked, carry-on]); Google leaves fees it doesn't know
+  (Frontier) unpriced with the count unchanged, which would otherwise read as
+  a free bag. Only the re-fetched row is checked: a round trip's outbound is
+  the original search's and never shows the bag. A failed re-price is retried once (`VARIANT_ATTEMPTS`) and then
+  only blanks its own fields. MCP `search_flights` runs it by default
+  (`fare_details`), costing up to 4x the page fetches.
+- `ds:1[5]` is Google's "Price insights" panel; `parse_price_insights` decodes
+  it (level code 1 low / 2-4 typical / 5 high, range at `[4]`/`[5]`, daily
+  history at `[10][0]`, cheapest-time-to-book window at `[13]` when present)
+  and `SearchFlights.price_insights` exposes the first page's. It covers every
+  flight on the route — fli's client-side filters come after — and has no
+  history for multi-passenger searches, whose prices are party totals.
+- A round-trip combo's price is the **return** row's (`itinerary_price`): the
+  return page prices each exact pairing ("$344 round trip total") while the
+  outbound row is only its cheapest pairing ("from $238"). Combos are re-sorted
+  by that total under `SortBy.CHEAPEST`.
+- Airline include/exclude ride in segment fields 6/7 with alliances (Google
+  back-fills the board and its price insights follow the filter; measured
+  2026-11-24) and are re-checked client-side. Price cap, max duration and
+  departure windows are applied only after fetching by
+  `apply_client_side_filters()` — `has_client_side_filters()` says when, and
+  MCP then notes that Google's insights cover flights fli hid.
+- **Error-13 pages.** A page can carry `ds:1` as an `ErrorResponse` (code 13,
+  `errorHasStatus`) instead of results — Google's server-side search was
+  refused. Rare normally, but it clusters and, after a burst from one IP,
+  reached most pages for a while (2026-11-24). `extract_page_error` detects
+  it; `fetch_payload` retries on `PAGE_ERROR_BACKOFF` and then raises
+  `SearchRejectedError(retryable=True)`, not the consent-page hint. A round
+  trip survives a failed return page (`SearchFlights.unexpanded_outbounds`,
+  reported in MCP `notes`); only all failing raises. A date sweep retries
+  transiently failed dates once after `DATE_RETRY_DELAY` (≤
+  `MAX_DATE_RETRIES`), and `SearchDates.skipped_dates` lists every unpriced
+  date with a reason, so a date is never dropped silently.
 - Multi-city raises `SearchUnsupportedError` — the page inlines no rows for it.
 - `get_booking_options` hits `GetBookingResults`, which is still gated, so it
   currently raises `SearchRejectedError`. Booking deep links (`tfs`) are built
@@ -243,7 +287,17 @@ Search for flights on a specific date.
 - `children` / `infants_in_seat` / `infants_on_lap` - Passenger mix additions;
   see "Note on passenger limits" below
 
-**Response:** Each flight in `flights[]` carries its own `booking_url` — a
+- `exclude_basic_economy` / `checked_bags` / `carry_on` - Price at the cheapest
+  non-basic fare / with bag fees included (Google prices at most one checked bag)
+- `fare_details` - Default true: add each flight's `fare` block (see below)
+
+**Response:** Each flight carries `bags_included` (`{carry_on, checked}` from
+the row) and, with `fare_details`, a `fare` block: `basic_economy`,
+`price_without_basic`, `upgrade_cost`, `checked_bag_fee`, `carry_on_fee` (any
+undeterminable field is omitted). The top-level `price_insights` is Google's
+panel (`price_level`, `typical_range`, `history`, `cheapest_time_to_book`,
+`summary`, plus a `note` when client-side filters are active). Round-trip
+`price` is the pairing total. Each flight in `flights[]` carries its own `booking_url` — a
 `tfs` protobuf deep link that opens the specific itinerary's booking page
 (vendor fares + "Continue" CTA) on Google Flights. The token is deterministic
 (no session id), so the same itinerary always yields the same URL, and it
@@ -388,9 +442,9 @@ other validators).
 ### Note on emissions
 The API surface still accepts the `emissions` filter, but the search-page
 transport has no `tfs` field for it, so it is **currently ignored** — the
-search logs a warning naming it and returns unfiltered results. The same is
-true of `checked_bags` / `carry_on` and `exclude_basic_economy`. See
-"Search transport" above.
+search logs a warning naming it and returns unfiltered results. (`checked_bags`
+/ `carry_on` and `exclude_basic_economy` used to be ignored too; they are now
+encoded — see "Search transport" above.)
 
 Independently of that: raw CO₂ figures are intentionally **not** returned in
 CLI output or MCP tool responses, and that is unchanged.

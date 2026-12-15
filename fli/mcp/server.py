@@ -52,8 +52,10 @@ from fli.models import (
 )
 from fli.models.google_flights.explore import KG_MID_PREFIXES
 from fli.search import SearchDates, SearchExplore, SearchFlights
+from fli.search._tfs import has_client_side_filters
 from fli.search.dates import MAX_DATES_PER_SEARCH
-from fli.search.exceptions import SearchParseError
+from fli.search.exceptions import SearchParseError, SearchRejectedError
+from fli.search.fares import fetch_fare_details, itinerary_price
 from fli.search.flights import SPARSE_PASSENGER_MIX_WARNING
 
 
@@ -127,6 +129,40 @@ async def health_check(_request: Request) -> JSONResponse:
 # README.
 _IGNORED_BY_TRANSPORT = "Currently ignored by the search-page transport (logged as a warning)."
 
+_EXCLUDE_BASIC_DESCRIPTION = (
+    "Exclude basic economy fares: each flight is priced at its cheapest non-basic fare."
+)
+_CHECKED_BAGS_DESCRIPTION = (
+    "Checked bags whose fees to include in the price (0-2). Google prices at most "
+    "one checked bag, so 2 is priced as 1."
+)
+_CARRY_ON_DESCRIPTION = (
+    "Include a carry-on bag's fee in the price (a fare that does not allow one is "
+    "priced at the cheapest fare that does)."
+)
+_MAX_RESULTS_DESCRIPTION = (
+    "Return at most this many itineraries (best first). Fewer results also means "
+    "fewer pages to re-price for fare_details."
+)
+_COMPACT_DESCRIPTION = (
+    "Return each itinerary as one summary line per direction plus price, fare, bags "
+    "and booking_url, instead of full leg detail. Default: automatic - full detail "
+    "unless the response would exceed ~60 KB (large round trips), then compact."
+)
+# Above this many characters of JSON, an automatic-mode response switches to
+# the compact form: a top_n=10 round trip measured 125-158 KB in full,
+# beyond what an MCP client will pass on to the model.
+_COMPACT_THRESHOLD = 60_000
+
+_FARE_DETAILS_DESCRIPTION = (
+    "Also report, per flight, whether its price is a basic-economy fare, what the "
+    "next fare up costs, and what a checked bag (and a carry-on, when the fare "
+    "has none) adds on these dates - details Google otherwise shows only after a "
+    "flight is picked. Works by re-running the search with Google's own fare and "
+    "bag filters, so it costs up to 4x the page fetches (a round trip: up to "
+    "4 x (1 + top_n)). Set false for a faster, price-only search."
+)
+
 
 class FlightSearchParams(BaseModel):
     """Parameters for searching flights on a specific date."""
@@ -170,7 +206,7 @@ class FlightSearchParams(BaseModel):
     infants_on_lap: int = Field(0, ge=0, description="Number of lap infants (under 2, no seat)")
     exclude_basic_economy: bool = Field(
         False,
-        description=f"Exclude basic economy fares from results. {_IGNORED_BY_TRANSPORT}",
+        description=_EXCLUDE_BASIC_DESCRIPTION,
     )
     emissions: str = Field(
         "ALL",
@@ -180,12 +216,15 @@ class FlightSearchParams(BaseModel):
         0,
         ge=0,
         le=2,
-        description=f"Number of checked bags in price (0-2). {_IGNORED_BY_TRANSPORT}",
+        description=_CHECKED_BAGS_DESCRIPTION,
     )
     carry_on: bool = Field(
         False,
-        description=f"Include carry-on bag fee in displayed price. {_IGNORED_BY_TRANSPORT}",
+        description=_CARRY_ON_DESCRIPTION,
     )
+    fare_details: bool = Field(True, description=_FARE_DETAILS_DESCRIPTION)
+    max_results: int | None = Field(None, ge=1, le=200, description=_MAX_RESULTS_DESCRIPTION)
+    compact: bool | None = Field(None, description=_COMPACT_DESCRIPTION)
     show_all_results: bool = Field(
         True, description="Return all available results instead of curated ~30"
     )
@@ -593,6 +632,84 @@ def _flight_extras(flight: Any) -> dict[str, Any]:
     layovers = getattr(flight, "layovers", None)
     if layovers:
         out["layovers"] = [_serialize_layover(lo) for lo in layovers]
+    checked = getattr(flight, "checked_bags_included", None)
+    carry_on = getattr(flight, "carry_on_bags_included", None)
+    if checked is not None or carry_on is not None:
+        out["bags_included"] = {"carry_on": carry_on, "checked": checked}
+    return out
+
+
+# Carriers that sell no through-tickets with other airlines, so a round trip
+# pairing one of them with any other airline is two separate tickets. Kept to
+# low-cost carriers whose model is exactly that (it changes rarely); a fuller
+# alliance/interline table would go stale, and Google exposes no such flag in
+# the page rows.
+_NO_INTERLINE_CARRIERS = frozenset(
+    {"WN", "F9", "NK", "G4", "SY", "MX", "XP", "FR", "U2", "W6", "TR", "AK", "5J"}
+)
+
+_SEPARATE_TICKETS_NOTE = (
+    "Itineraries with separate_tickets are two one-way tickets on different airlines: "
+    "each airline charges its own bag fee, and if a delay makes you miss the second "
+    "flight neither airline has to rebook you."
+)
+
+
+def _carriers(flight: Any) -> set[str]:
+    return {_airline_code(leg.airline) for leg in flight.legs}
+
+
+def _ticketing(outbound: Any, return_flight: Any) -> dict[str, Any]:
+    """Label a round-trip pairing that is not one airline's ticket.
+
+    ``mixed_airlines`` is a plain fact: the two directions share no marketing
+    carrier. ``separate_tickets`` is only claimed when it must be so — one side
+    flies a carrier that does not interline (Southwest, the low-cost
+    carriers), or Google flagged a self-transfer — since allied airlines can
+    sell one ticket across both directions.
+    """
+    out_carriers, back_carriers = _carriers(outbound), _carriers(return_flight)
+    mixed = not (out_carriers & back_carriers)
+    self_transfer = bool(outbound.self_transfer or return_flight.self_transfer)
+    labels: dict[str, Any] = {}
+    if mixed:
+        labels["mixed_airlines"] = True
+    if self_transfer or (mixed and (out_carriers | back_carriers) & _NO_INTERLINE_CARRIERS):
+        labels["separate_tickets"] = True
+    return labels
+
+
+def _direction_summary(flight: Any) -> str:
+    """One line per direction: flights, airports, times, duration, stops."""
+    first, last = flight.legs[0], flight.legs[-1]
+    numbers = "+".join(f"{_airline_code(leg.airline)}{leg.flight_number}" for leg in flight.legs)
+    departs = first.departure_datetime
+    arrives = last.arrival_datetime
+    days = (arrives.date() - departs.date()).days
+    hours, minutes = divmod(flight.duration, 60)
+    stops = (
+        "nonstop"
+        if flight.stops == 0
+        else f"{flight.stops} stop{'s' if flight.stops > 1 else ''} via "
+        + ",".join(_iata(leg.arrival_airport) for leg in flight.legs[:-1])
+    )
+    return (
+        f"{numbers} {_iata(first.departure_airport)} {departs:%a %b %d %H:%M} -> "
+        f"{_iata(last.arrival_airport)} {arrives:%H:%M}{f' (+{days})' if days else ''}"
+        f" | {hours}h{minutes:02d} | {stops}"
+    )
+
+
+def _compact_flight_result(flight: Any, full: dict[str, Any]) -> dict[str, Any]:
+    """Shrink a result to one summary line per direction plus the decision fields."""
+    segments = list(flight) if isinstance(flight, tuple) else [flight]
+    out: dict[str, Any] = {"price": full["price"], "currency": full["currency"]}
+    out["outbound"] = _direction_summary(segments[0])
+    if len(segments) > 1:
+        out["return"] = _direction_summary(segments[-1])
+    for key in ("bags_included", "fare", "mixed_airlines", "separate_tickets", "booking_url"):
+        if key in full:
+            out[key] = full[key]
     return out
 
 
@@ -617,11 +734,12 @@ def _serialize_flight_result(
     segments = list(flight)
 
     if len(segments) == 2 and is_round_trip:
-        # Google Flights returns the full round-trip price on the outbound leg
+        # The return row is priced as this exact pairing's round-trip total;
+        # the outbound row only says what its cheapest pairing costs.
         outbound, return_flight = segments
         out = {
-            "price": outbound.price,
-            "currency": outbound.currency or CONFIG.default_currency,
+            "price": itinerary_price(flight),
+            "currency": return_flight.currency or outbound.currency or CONFIG.default_currency,
             "legs": [
                 *[_serialize_flight_leg(leg) for leg in outbound.legs],
                 *[_serialize_flight_leg(leg) for leg in return_flight.legs],
@@ -631,6 +749,7 @@ def _serialize_flight_result(
         return_extras = _flight_extras(return_flight)
         if return_extras:
             out["return_flight"] = return_extras
+        out.update(_ticketing(outbound, return_flight))
         if booking_url:
             out["booking_url"] = booking_url
         return out
@@ -646,6 +765,92 @@ def _serialize_flight_result(
     out.update(_flight_extras(price_segment))
     if booking_url:
         out["booking_url"] = booking_url
+    return out
+
+
+_INSIGHTS_SCOPE_NOTE = (
+    "Google's price insights cover every flight matching the route, date and airline "
+    "filters. This search's price, duration and departure-time filters are applied "
+    "afterwards, so the current price and range can be below anything listed in flights."
+)
+
+
+def _days_until(reported: int | None, departure_date: str | None) -> int | None:
+    """Google's own count when the panel has one, else counted from today."""
+    if reported is not None or not departure_date:
+        return reported
+    try:
+        departure = datetime.strptime(departure_date, "%Y-%m-%d").date()
+    except ValueError:
+        return None
+    return max((departure - datetime.now().date()).days, 0)
+
+
+def _money(amount: float, currency: str) -> str:
+    return f"{currency} {amount:,.0f}"
+
+
+def _serialize_price_insights(insights: Any, departure_date: str | None = None) -> dict[str, Any]:
+    """Shape Google's "Price insights" panel for the tool response.
+
+    ``summary`` restates the panel in one or two sentences, so a caller can
+    quote it without re-deriving the wording from the numbers.
+    """
+    currency = insights.currency or CONFIG.default_currency
+    level = insights.price_level.value if insights.price_level is not None else None
+    out: dict[str, Any] = {
+        "current_price": insights.current_price,
+        "price_level": level,
+        "typical_range": (
+            {"low": insights.typical_low, "high": insights.typical_high}
+            if insights.typical_low is not None and insights.typical_high is not None
+            else None
+        ),
+        "currency": currency,
+        "days_until_departure": _days_until(insights.days_until_departure, departure_date),
+        "history": [
+            {"date": point.date.isoformat(), "price": point.price} for point in insights.history
+        ],
+    }
+
+    parts = []
+    if insights.current_price is not None and level is not None:
+        sentence = f"{_money(insights.current_price, currency)} is {level} for this search"
+        if out["typical_range"]:
+            sentence += (
+                f" (similar trips usually cost {_money(insights.typical_low, currency)}"
+                f"-{_money(insights.typical_high, currency)})"
+            )
+        parts.append(sentence + ".")
+    if insights.history:
+        lowest = min(insights.history, key=lambda point: point.price)
+        parts.append(
+            f"Lowest in the last {len(insights.history)} days: "
+            f"{_money(lowest.price, currency)} on {lowest.date.isoformat()}."
+        )
+
+    window = insights.booking_window
+    if window is not None:
+        out["cheapest_time_to_book"] = {
+            "start_date": window.start_date.isoformat(),
+            "end_date": window.end_date.isoformat(),
+            "days_before_departure": (
+                [window.days_before_departure_start, window.days_before_departure_end]
+                if window.days_before_departure_start is not None
+                and window.days_before_departure_end is not None
+                else None
+            ),
+            "average_savings": window.average_savings,
+        }
+        sentence = (
+            "The cheapest time to book is usually "
+            f"{window.start_date.isoformat()} to {window.end_date.isoformat()}"
+        )
+        if window.average_savings is not None:
+            sentence += f", when prices average {_money(window.average_savings, currency)} less"
+        parts.append(sentence + ".")
+    if parts:
+        out["summary"] = " ".join(parts)
     return out
 
 
@@ -674,6 +879,11 @@ def _serialize_date_result(
         "currency": date_result.currency or CONFIG.default_currency,
         "return_date": return_date,
     }
+    level = getattr(date_result, "price_level", None)
+    if level is not None:
+        out["price_level"] = level.value
+    if getattr(date_result, "typical_low", None) is not None:
+        out["typical_range"] = {"low": date_result.typical_low, "high": date_result.typical_high}
     if departure:
         out["booking_url"] = _google_flights_url(
             origins, destinations, departure, return_date, *locale
@@ -847,16 +1057,83 @@ def _execute_flight_search(params: FlightSearchParams) -> dict[str, Any]:
             for f in flights
         ]
 
-        if CONFIG.max_results:
-            flight_results = flight_results[: CONFIG.max_results]
+        # Truncate before re-pricing, so fare_details only fetches the pages
+        # behind itineraries the caller will actually see.
+        limits = [n for n in (params.max_results, CONFIG.max_results) if n]
+        if limits:
+            flights = flights[: min(limits)]
+            flight_results = flight_results[: min(limits)]
 
-        return {
+        if params.fare_details:
+            fares = fetch_fare_details(
+                filters,
+                flights,
+                search_factory=SearchFlights,
+                top_n=params.top_n,
+                currency=currency,
+                language=params.language,
+                country=params.country,
+            )
+            for serialized, fare in zip(flight_results, fares, strict=True):
+                fare_fields = fare.model_dump(exclude_none=True)
+                if fare_fields:
+                    serialized["fare"] = fare_fields
+
+        response = {
             "success": True,
             "flights": flight_results,
             "count": len(flight_results),
             "trip_type": trip_type.name,
             "booking_url": booking_url,
         }
+        notes = []
+        if any(f.get("separate_tickets") for f in flight_results):
+            notes.append(_SEPARATE_TICKETS_NOTE)
+        if search_client.unexpanded_outbounds:
+            notes.append(
+                f"Return flights for {search_client.unexpanded_outbounds} outbound "
+                "option(s) failed to load, so their pairings are missing. Retrying the "
+                "search later may fill them in."
+            )
+        carriers = {
+            _airline_code(leg.airline)
+            for f in flights
+            for segment in (f if isinstance(f, tuple) else (f,))
+            for leg in segment.legs
+        }
+        policies = {
+            code: url
+            for code, url in (search_client.baggage_policies or {}).items()
+            if code in carriers
+        }
+        if policies:
+            response["baggage_policies"] = policies
+        if search_client.price_insights is not None:
+            insights = _serialize_price_insights(
+                search_client.price_insights, params.departure_date
+            )
+            if has_client_side_filters(filters):
+                insights["note"] = _INSIGHTS_SCOPE_NOTE
+            response["price_insights"] = insights
+
+        compact = params.compact
+        if compact is None:
+            compact = len(json.dumps(response, default=str)) > _COMPACT_THRESHOLD
+            if compact:
+                notes.append(
+                    "Shown in compact form (one line per direction) because the full "
+                    "response was too large; pass compact=false with a smaller "
+                    "max_results for full leg detail."
+                )
+        if compact:
+            response["flights"] = [
+                _compact_flight_result(f, full)
+                for f, full in zip(flights, flight_results, strict=True)
+            ]
+            response["compact"] = True
+        if notes:
+            response["notes"] = notes
+        return response
 
     except ParseError as e:
         return {
@@ -922,6 +1199,25 @@ def _execute_booking_options(
             return {"success": True, "options": [], "count": 0, "booking_url": booking_url}
 
         flight = _match_flight(flights, flight_numbers)
+        if (
+            flight is None
+            and flight_numbers
+            and params.top_n < 10
+            and len(filters.flight_segments) > 1
+        ):
+            # A round trip only pairs its top_n cheapest outbounds; the
+            # requested itinerary may sit just past them. One wider search
+            # before giving up.
+            wider = search_client.search(
+                filters,
+                top_n=10,
+                currency=currency,
+                language=params.language,
+                country=params.country,
+            )
+            if wider:
+                flights = wider
+                flight = _match_flight(flights, flight_numbers)
         if flight is None:
             return {
                 "success": False,
@@ -939,14 +1235,6 @@ def _execute_booking_options(
                 "retryable": False,
             }
 
-        options = search_client.get_booking_options(
-            flight,
-            filters,
-            currency=currency,
-            language=params.language,
-            country=params.country,
-        )
-
         is_round_trip = trip_type == TripType.ROUND_TRIP
         flight_booking_url = search_client.build_flight_booking_url(
             flight,
@@ -956,6 +1244,47 @@ def _execute_booking_options(
             seat_type=filters.seat_type,
             passenger_info=filters.passenger_info,
         )
+        try:
+            options = search_client.get_booking_options(
+                flight,
+                filters,
+                currency=currency,
+                language=params.language,
+                country=params.country,
+            )
+        except SearchRejectedError as e:
+            # Google still gates the per-seller list (#223), but the matched
+            # itinerary, its booking page and its fare details are all
+            # available — return those rather than a bare refusal.
+            selected = _serialize_flight_result(
+                flight, is_round_trip, booking_url=flight_booking_url
+            )
+            (fare,) = fetch_fare_details(
+                filters,
+                [flight],
+                search_factory=SearchFlights,
+                currency=currency,
+                language=params.language,
+                country=params.country,
+            )
+            fare_fields = fare.model_dump(exclude_none=True)
+            if fare_fields:
+                selected["fare"] = fare_fields
+            return {
+                "success": False,
+                "error": str(e),
+                "selected_flight": selected,
+                "options": [],
+                "booking_url": booking_url,
+                "note": (
+                    "Per-seller fares are unavailable (Google requires a browser-signed "
+                    "request for them). selected_flight.booking_url opens this itinerary's "
+                    "booking page on Google Flights, where the sellers are listed; "
+                    "selected_flight.fare has its basic-economy status, next-fare cost "
+                    "and bag fees."
+                ),
+                **classify_error(e).as_fields(),
+            }
         serialized = [_serialize_booking_option(o) for o in options]
         result = {
             "success": True,
@@ -999,6 +1328,37 @@ def _execute_booking_options(
             "options": [],
             **classify_error(e).as_fields(),
         }
+
+
+def _date_search_extras(search_client: Any, dates: list | None) -> dict[str, Any]:
+    """Report the dates a sweep could not price, and its cheapest date's insights."""
+    out: dict[str, Any] = {}
+    skipped = list(getattr(search_client, "skipped_dates", None) or [])
+    if skipped:
+        out["skipped_dates"] = [
+            {
+                "date": d.date.isoformat(),
+                "reason": d.reason,
+                **({"detail": d.detail} if d.detail else {}),
+            }
+            for d in skipped
+        ]
+        failed = sum(1 for d in skipped if d.reason == "failed")
+        if failed:
+            out["note"] = (
+                f"{failed} date(s) failed to load even after a retry, so they are missing "
+                "from dates - not because they have no flights. Search them again with "
+                "search_flights, or retry the range later."
+            )
+    insights = getattr(search_client, "price_insights", None)
+    if insights is not None and dates:
+        # SearchDates keeps the insights of its cheapest date's page.
+        cheapest = _date_str(min(dates, key=lambda d: d.price).date[0])
+        out["price_insights"] = {
+            "date": cheapest,
+            **_serialize_price_insights(insights, cheapest),
+        }
+    return out
 
 
 def _execute_date_search(params: DateSearchParams) -> dict[str, Any]:
@@ -1073,6 +1433,7 @@ def _execute_date_search(params: DateSearchParams) -> dict[str, Any]:
             country=params.country,
         )
 
+        extras = _date_search_extras(search_client, dates)
         if not dates:
             return {
                 "success": True,
@@ -1080,6 +1441,7 @@ def _execute_date_search(params: DateSearchParams) -> dict[str, Any]:
                 "count": 0,
                 "trip_type": trip_type.name,
                 "date_range": f"{filters.from_date} to {filters.to_date}",
+                **extras,
             }
 
         if params.sort_by_price:
@@ -1099,6 +1461,7 @@ def _execute_date_search(params: DateSearchParams) -> dict[str, Any]:
             "trip_type": trip_type.name,
             "date_range": f"{filters.from_date} to {filters.to_date}",
             "duration": params.trip_duration if params.is_round_trip else None,
+            **extras,
         }
 
     except ParseError as e:
@@ -1414,7 +1777,7 @@ def search_flights(
     ] = 0,
     exclude_basic_economy: Annotated[
         bool,
-        Field(description=f"Exclude basic economy fares from results. {_IGNORED_BY_TRANSPORT}"),
+        Field(description=_EXCLUDE_BASIC_DESCRIPTION),
     ] = False,
     emissions: Annotated[
         str,
@@ -1423,14 +1786,14 @@ def search_flights(
     checked_bags: Annotated[
         int,
         Field(
-            description=f"Number of checked bags in price (0-2). {_IGNORED_BY_TRANSPORT}",
+            description=_CHECKED_BAGS_DESCRIPTION,
             ge=0,
             le=2,
         ),
     ] = 0,
     carry_on: Annotated[
         bool,
-        Field(description=f"Include carry-on bag fee in displayed price. {_IGNORED_BY_TRANSPORT}"),
+        Field(description=_CARRY_ON_DESCRIPTION),
     ] = False,
     show_all_results: Annotated[
         bool,
@@ -1487,11 +1850,33 @@ def search_flights(
             le=10,
         ),
     ] = 5,
+    fare_details: Annotated[bool, Field(description=_FARE_DETAILS_DESCRIPTION)] = True,
+    max_results: Annotated[
+        int | None, Field(description=_MAX_RESULTS_DESCRIPTION, ge=1, le=200)
+    ] = None,
+    compact: Annotated[bool | None, Field(description=_COMPACT_DESCRIPTION)] = None,
 ) -> dict[str, Any]:
     """Search for flights between two airports on a specific date.
 
     Returns a list of available flights with prices, durations, and leg details.
     Supports one-way and round-trip searches with various filtering options.
+
+    Each flight also says which bags its fare includes (`bags_included`) and,
+    with `fare_details` (default on), a `fare` block: `basic_economy`,
+    `price_without_basic` / `upgrade_cost` (the next fare up),
+    `checked_bag_fee`, and for fares without a carry-on either `carry_on_fee`
+    or `carry_on_requires_upgrade` (bringing one means buying the next fare).
+    `baggage_policies` links each airline's own bag-fee page. The top-level
+    `price_insights` is Google's "Price insights" panel for the search:
+    whether the current price is low / typical / high, the usual range, about
+    60 days of price history, and when it is usually cheapest to book.
+
+    Round-trip prices are the total for that outbound + return pairing.
+    A pairing on two airlines carries `mixed_airlines`, and `separate_tickets`
+    when it is certainly two tickets (own bag fees, no protection if a delay
+    breaks the connection). Large responses switch to `compact` form, one
+    line per direction; `max_results` caps the list. `notes` explains
+    anything incomplete.
 
     On failure (`success: false`), the response also carries `error_type`
     (e.g. `validation_error`, `timeout`, `parse_error`) and a `retryable`
@@ -1529,6 +1914,9 @@ def search_flights(
         exclude_alliance=exclude_alliance,
         min_layover=min_layover,
         max_layover=max_layover,
+        fare_details=fare_details,
+        max_results=max_results,
+        compact=compact,
     )
     return _execute_flight_search(params)
 
@@ -1650,7 +2038,13 @@ def search_dates(
     """Find the cheapest travel dates between two airports within a date range.
 
     Returns a list of dates with their prices, useful for flexible travel planning.
-    Supports both one-way and round-trip searches.
+    Supports both one-way and round-trip searches. Each date carries
+    `price_level` (low / typical / high against that date's usual range) and
+    `typical_range`. Every date in the range is either priced or listed in
+    `skipped_dates` with a reason (`no_flights`, `failed`,
+    `beyond_booking_window`, `not_attempted`); a `failed` date is missing
+    because its page did not load, not because it has no flights.
+    `price_insights` is Google's panel for the cheapest date.
 
     On failure (`success: false`), the response also carries `error_type`
     (e.g. `validation_error`, `timeout`, `parse_error`) and a `retryable`
@@ -1901,7 +2295,7 @@ def get_booking_options(
     ] = None,
     exclude_basic_economy: Annotated[
         bool,
-        Field(description=f"Exclude basic economy fares from results. {_IGNORED_BY_TRANSPORT}"),
+        Field(description=_EXCLUDE_BASIC_DESCRIPTION),
     ] = False,
     currency: Annotated[
         str | None,
@@ -1953,14 +2347,14 @@ def get_booking_options(
     checked_bags: Annotated[
         int,
         Field(
-            description=f"Number of checked bags in price (0-2). {_IGNORED_BY_TRANSPORT}",
+            description=_CHECKED_BAGS_DESCRIPTION,
             ge=0,
             le=2,
         ),
     ] = 0,
     carry_on: Annotated[
         bool,
-        Field(description=f"Include carry-on bag fee in displayed price. {_IGNORED_BY_TRANSPORT}"),
+        Field(description=_CARRY_ON_DESCRIPTION),
     ] = False,
     top_n: Annotated[
         int,
@@ -1993,6 +2387,13 @@ def get_booking_options(
     result" may differ from the one the user saw, and a flight found only
     because ``search_flights`` was called with a higher ``top_n`` may not be
     found at all.
+
+    **Currently** Google refuses the per-seller list (``rejected_error``), but
+    the response still carries ``selected_flight`` with its ``booking_url``
+    (the itinerary's booking page, where sellers are listed) and ``fare``
+    (basic economy, next fare, bag fees). A round-trip itinerary not found
+    among the default ``top_n`` outbounds is looked for once more with
+    ``top_n`` = 10.
 
     On failure (``success: false``, including "no flight matched
     flight_numbers"), the response also carries ``error_type`` (e.g.

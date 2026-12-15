@@ -15,7 +15,8 @@ addressed by a ``tfs`` protobuf parameter instead of the ``f.req`` JSON
 struct, which is what this module builds.
 
 Scope note: ``tfs`` carries trip type, segments, stop limit, cabin,
-passengers, alliances and layover restrictions. Filters with no known
+passengers, airlines and alliances, layover restrictions, priced-in bags and
+the basic-economy exclusion. Filters with no known
 ``tfs`` field (airline include/exclude, price cap, duration, departure
 window) are applied to the decoded results instead — see
 :func:`apply_client_side_filters`. Anything that can be
@@ -38,8 +39,14 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from fli.models.google_flights.base import TripType
-from fli.search._proto import LegSpec, encode_tfs_payload, encode_tfs_segment, passenger_codes
-from fli.search.exceptions import SearchUnsupportedError
+from fli.search._proto import (
+    MAX_PRICED_CHECKED_BAGS,
+    LegSpec,
+    encode_tfs_payload,
+    encode_tfs_segment,
+    passenger_codes,
+)
+from fli.search.exceptions import SearchRejectedError, SearchUnsupportedError
 
 if TYPE_CHECKING:
     from fli.models import FlightResult
@@ -67,6 +74,17 @@ PAGE_URL = "https://www.google.com/travel/flights"
 PAGE_FETCH_ATTEMPTS = 3
 PAGE_RETRY_BACKOFF = (0.5, 1.5)
 
+# A page can also arrive with ``ds:1`` holding an error instead of results —
+# ``data:[13, null, [["...ErrorResponse", ...]]], errorHasStatus: true`` —
+# when Google's own server-side search call was refused (code 13). That is
+# the Explore RPC's intermittent refusal reaching search pages: rare in normal
+# use but clustered, and under a burst from one IP it reached most pages
+# (measured 2026-11-24: 10 of 12 spaced fetches). It clears with time, not
+# with fast retries, so it gets a longer schedule, and once that is spent the
+# fetch raises a retryable SearchRejectedError instead of the consent-page
+# hint a genuinely blob-less page gets.
+PAGE_ERROR_BACKOFF = (1.5, 4.0)
+
 # Indirection so tests can observe the backoff without sleeping and without
 # patching the global ``time`` module.
 _sleep = time.sleep
@@ -75,14 +93,12 @@ _sleep = time.sleep
 _DS_BLOB = re.compile(r"AF_initDataCallback\((\{.*?\})\);", re.S)
 _DS_KEY = re.compile(r"key:\s*'([^']+)'")
 _DS_DATA = re.compile(r"data:(.*?), sideChannel", re.S)
+_DS_ERROR_CODE = re.compile(r"data:\s*\[(\d+),")
+_DS_ERROR_MARKERS = ("errorHasStatus", "ErrorResponse")
 
 # Filters with no ``tfs`` encoding and no reliable post-hoc equivalent —
 # the decoded rows don't carry the data needed to apply them locally.
-_UNSUPPORTED = (
-    "emissions",
-    "bags",
-    "exclude_basic_economy",
-)
+_UNSUPPORTED = ("emissions",)
 
 
 def _iata(value: Any) -> str:
@@ -140,9 +156,19 @@ def build_tfs(filters: Any, *, travel_dates: list[str] | None = None) -> str:
     stops = filters.stops.value
     passengers = passenger_codes(filters.passenger_info)
 
-    # Google reads alliances out of the same carrier lists as airline codes.
-    carriers = [a.value for a in (getattr(filters, "alliances", None) or [])]
-    carriers_exclude = [a.value for a in (getattr(filters, "alliances_exclude", None) or [])]
+    # Google reads airline codes and alliance names out of the same carrier
+    # lists (segment fields 6 / 7). Sending airlines there, not just filtering
+    # rows afterwards, lets Google back-fill the board with that airline's
+    # flights and makes its price insights describe them (measured
+    # 2026-11-24: excluding DL and B6 on JFK-LAX surfaced an Alaska flight the
+    # unfiltered page never listed; a DL-only page priced its panel at $203 /
+    # $100-355 against $199 / $85-200 unfiltered).
+    carriers = [_iata(a) for a in (getattr(filters, "airlines", None) or [])] + [
+        a.value for a in (getattr(filters, "alliances", None) or [])
+    ]
+    carriers_exclude = [_iata(a) for a in (getattr(filters, "airlines_exclude", None) or [])] + [
+        a.value for a in (getattr(filters, "alliances_exclude", None) or [])
+    ]
     layovers = getattr(filters, "layover_restrictions", None)
 
     segments = b""
@@ -163,11 +189,24 @@ def build_tfs(filters: Any, *, travel_dates: list[str] | None = None) -> str:
             max_layover=getattr(layovers, "max_duration", None),
         )
 
+    bags = getattr(filters, "bags", None)
+    checked = bags.checked_bags if bags is not None else 0
+    if checked > MAX_PRICED_CHECKED_BAGS:
+        logger.warning(
+            "Google Flights prices at most %d checked bag; showing prices with %d, not %d",
+            MAX_PRICED_CHECKED_BAGS,
+            MAX_PRICED_CHECKED_BAGS,
+            checked,
+        )
+
     return encode_tfs_payload(
         segments,
         is_one_way=filters.trip_type == TripType.ONE_WAY,
         passengers=passengers,
         seat=filters.seat_type.value,
+        carry_on_bags=int(bags.carry_on) if bags is not None else 0,
+        checked_bags=checked,
+        exclude_basic_economy=bool(getattr(filters, "exclude_basic_economy", False)),
     )
 
 
@@ -184,31 +223,55 @@ def page_url(
     return f"{PAGE_URL}?{'&'.join(params)}"
 
 
-def extract_payload(html: str) -> Any | None:
-    """Pull the ``ds:1`` payload out of a rendered search page.
-
-    Returns the same structure the RPC used to hand back, so callers can
-    keep reading ``payload[2]`` / ``payload[3]`` for flight rows.
-    """
+def _payload_text(html: str) -> str | None:
+    """Return the raw JSON text of the page's ``ds:1`` results, if present."""
     for match in _DS_BLOB.finditer(html):
         blob = match.group(1)
         key = _DS_KEY.search(blob)
         if not key or key.group(1) != "ds:1":
             continue
         data = _DS_DATA.search(blob)
-        if not data:
+        if data:
+            return data.group(1)
+    return None
+
+
+def extract_payload(html: str) -> Any | None:
+    """Pull the ``ds:1`` payload out of a rendered search page.
+
+    Returns the same structure the RPC used to hand back, so callers can
+    keep reading ``payload[2]`` / ``payload[3]`` for flight rows.
+    """
+    return _parse_payload(_payload_text(html))
+
+
+def _parse_payload(text: str | None) -> Any | None:
+    if text is None:
+        return None
+    try:
+        return json.loads(text)
+    except (ValueError, json.JSONDecodeError) as exc:
+        # One concise line. This sits on the per-page path, which the retry
+        # below runs up to three times and a date sweep runs once per date —
+        # with no logging configured, `exc_info` here would put hundreds of
+        # full tracebacks on stderr through `logging.lastResort`. The
+        # traceback stays at DEBUG.
+        logger.warning("ds:1 blob is not valid JSON: %s", exc)
+        logger.debug("ds:1 blob decode failed", exc_info=True)
+        return None
+
+
+def extract_page_error(html: str) -> int | None:
+    """Return the error code ``ds:1`` carries in place of results, if any."""
+    for match in _DS_BLOB.finditer(html):
+        blob = match.group(1)
+        key = _DS_KEY.search(blob)
+        if not key or key.group(1) != "ds:1":
             continue
-        try:
-            return json.loads(data.group(1))
-        except (ValueError, json.JSONDecodeError) as exc:
-            # One concise line. This sits on the per-page path, which the
-            # retry below runs up to three times and a date sweep runs once
-            # per date — with no logging configured, `exc_info` here would
-            # put hundreds of full tracebacks on stderr through
-            # `logging.lastResort`. The traceback stays at DEBUG.
-            logger.warning("ds:1 blob is not valid JSON: %s", exc)
-            logger.debug("ds:1 blob decode failed", exc_info=True)
+        if _DS_DATA.search(blob) or not any(m in blob for m in _DS_ERROR_MARKERS):
             return None
+        code = _DS_ERROR_CODE.search(blob)
+        return int(code.group(1)) if code else 0
     return None
 
 
@@ -280,6 +343,7 @@ def fetch_payload(client: Any, url: str) -> Any | None:
     # "Verifying..." page: a client without the hook never gets fresh ones.
     reset_pending = False
     retried_with_fresh_cookies = False
+    error_code = None
     for attempt in range(PAGE_FETCH_ATTEMPTS):
         retried_with_fresh_cookies = retried_with_fresh_cookies or reset_pending
         response = client.get(url, impersonate="chrome", allow_redirects=True)
@@ -291,6 +355,7 @@ def fetch_payload(client: Any, url: str) -> Any | None:
             return payload
         reason = _blocked_page_reason(response)
         reasons.append(reason)
+        error_code = extract_page_error(response.text)
         if reason == _UNSUPPORTED_REDIRECT:
             break
         if reason == _VERIFICATION:
@@ -302,7 +367,9 @@ def fetch_payload(client: Any, url: str) -> Any | None:
         # mixed run is not named at WARNING below, so this is the only record
         # of what each attempt hit.
         if attempt + 1 < PAGE_FETCH_ATTEMPTS:
-            delay = PAGE_RETRY_BACKOFF[min(attempt, len(PAGE_RETRY_BACKOFF) - 1)]
+            # An ErrorResponse page clears with time, not fast retries.
+            schedule = PAGE_ERROR_BACKOFF if error_code is not None else PAGE_RETRY_BACKOFF
+            delay = schedule[min(attempt, len(schedule) - 1)]
             logger.debug(
                 "Search page carried no ds:1 payload (attempt %d/%d, %s); retrying in %.1fs",
                 attempt + 1,
@@ -318,6 +385,18 @@ def fetch_payload(client: Any, url: str) -> Any | None:
                 PAGE_FETCH_ATTEMPTS,
                 reason or "unrecognised page",
             )
+    if error_code is not None:
+        # The last attempt was refused outright: a retryable rejection says
+        # so, where None would read as a consent page or a dead route.
+        raise SearchRejectedError(
+            error_code,
+            hint=(
+                "Google's search page answered with an error instead of results. "
+                "This comes in clusters, often after many searches in a short time; "
+                "wait a minute and retry."
+            ),
+            retryable=True,
+        )
     # The messages say "on every attempt", so name a shape only when every
     # attempt hit it; ``/unsupported`` ends the loop, so it stands on its own.
     last = reasons[-1] if reasons else None
@@ -341,6 +420,25 @@ def unsupported_filters(filters: Any) -> list[str]:
             continue
         named.append(attr)
     return named
+
+
+def has_client_side_filters(filters: Any) -> bool:
+    """Whether ``filters`` include ones Google never sees.
+
+    Price cap, maximum duration and departure windows are applied only by
+    :func:`apply_client_side_filters`, so anything Google reports about the
+    whole search — its "Price insights" panel, say — covers flights fli then
+    hides. Airlines and alliances ride in the request and are excluded here.
+    """
+    price_limit = getattr(filters, "price_limit", None)
+    return bool(
+        getattr(filters, "max_duration", None)
+        or getattr(price_limit, "max_price", None)
+        or any(
+            getattr(segment, "time_restrictions", None) is not None
+            for segment in getattr(filters, "flight_segments", None) or []
+        )
+    )
 
 
 def apply_client_side_filters(flights: list[Any], filters: Any) -> list[Any]:

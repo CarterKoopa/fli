@@ -94,6 +94,12 @@ Search for flights between two airports on a specific date.
 | `children` | int | No | 0 | Number of children (ages 2-11) |
 | `infants_in_seat` | int | No | 0 | Number of infants (under 2) occupying their own seat |
 | `infants_on_lap` | int | No | 0 | Number of lap infants (under 2, no seat) |
+| `exclude_basic_economy` | bool | No | false | Price each flight at its cheapest non-basic fare |
+| `checked_bags` | int | No | 0 | Checked bags whose fees to include in the price (0-2; Google prices at most 1) |
+| `carry_on` | bool | No | false | Include a carry-on bag's fee in the price |
+| `fare_details` | bool | No | true | Add a per-flight `fare` block (basic economy, next fare up, bag fees). Costs up to 4x the page fetches; set false for a faster price-only search |
+| `max_results` | int | No | null | Return at most this many itineraries (1-200) |
+| `compact` | bool | No | auto | One summary line per direction instead of full legs; automatic above ~60 KB |
 
 > **Passenger limits:** total travelers (`passengers + children + infants_in_seat +
 > infants_on_lap`) must be between 1 and 9, and `infants_on_lap` cannot exceed
@@ -127,14 +133,85 @@ Search for flights between two airports on a specific date.
           "flight_number": "178"
         }
       ],
+      "bags_included": {"carry_on": 1, "checked": 0},
+      "fare": {
+        "basic_economy": true,
+        "price_without_basic": 505.00,
+        "upgrade_cost": 55.00,
+        "checked_bag_fee": 75.00,
+        "carry_on_fee": 0.00
+      },
       "booking_url": "https://www.google.com/travel/flights/booking?tfs=CBwQAh..."
     }
   ],
   "count": 5,
   "trip_type": "ONE_WAY",
-  "booking_url": "https://www.google.com/travel/flights?q=Flights%20from%20JFK%20to%20LHR%20on%202026-03-15"
+  "booking_url": "https://www.google.com/travel/flights?q=Flights%20from%20JFK%20to%20LHR%20on%202026-03-15",
+  "price_insights": {
+    "current_price": 450.00,
+    "price_level": "typical",
+    "typical_range": {"low": 380.00, "high": 560.00},
+    "currency": "USD",
+    "days_until_departure": 110,
+    "history": [{"date": "2025-12-26", "price": 489.00}, "... about 60 more days ..."],
+    "cheapest_time_to_book": {
+      "start_date": "2025-11-20",
+      "end_date": "2026-01-29",
+      "days_before_departure": [115, 45],
+      "average_savings": 38.00
+    },
+    "summary": "USD 450 is typical for this search (similar trips usually cost USD 380-USD 560). ..."
+  }
 }
 ```
+
+**Fare class, bag fees and price insights.** Google shows a fare's tiers and
+bag fees only after a flight is picked, through a request fli cannot make (see
+"Search transport" in the README). With `fare_details` on, fli instead re-runs
+the search with Google's own "Economy (exclude Basic)" and Bags filters and
+compares each flight's price, giving:
+
+- `fare.basic_economy`: whether the listed price is a basic-economy fare;
+- `fare.price_without_basic` / `fare.upgrade_cost`: the cheapest non-basic
+  fare for the same flights, and the difference;
+- `fare.checked_bag_fee`: what one checked bag adds on these dates (0 when
+  the fare includes one), and `fare.carry_on_fee` for fares without a
+  carry-on. For a round trip both cover the whole trip.
+
+A field is left out when it could not be determined: Google did not list the
+itinerary in the re-priced search, could not price the bag (it does not know
+some carriers' fees, e.g. Frontier), or a re-priced page failed to load.
+`bags_included` comes straight from the row ("1 carry-on bag included. 0
+checked bags included." on the page) and costs nothing extra.
+
+`price_insights` is Google's "Price insights" panel for the search: the price
+level (`low` / `typical` / `high`) against the usual range, roughly 60 days of
+price history (absent for multi-passenger searches), and, for many one-way
+routes, the cheapest time to book with its average savings. It describes every
+flight on the route and date, so when the search also filters by airline,
+price, duration or departure time a `note` says the panel may quote prices
+below any listed flight. With several passengers, all prices are totals for
+the party.
+
+Round-trip prices are the total for that exact outbound + return pairing, as
+Google prices the return row; they are sorted by that total under the default
+`CHEAPEST` sort. A pairing whose two directions share no airline carries
+`mixed_airlines: true`, and `separate_tickets: true` when it is certainly two
+tickets (one side is a carrier that sells no through-tickets, such as
+Southwest, or Google flags a self-transfer): each airline then charges its own
+bag fee and neither has to rebook you after a missed connection.
+
+Other response fields:
+
+- `baggage_policies`: each airline's own baggage-fee page, from Google.
+- `notes`: anything incomplete, such as return flights that failed to load
+  for some outbounds.
+- `compact: true`: responses that would exceed ~60 KB (large round trips)
+  switch automatically to one summary line per direction (`outbound`,
+  `return`). `compact` forces it either way, and `max_results` caps the list.
+- For fares that don't allow a carry-on, `fare.carry_on_requires_upgrade:
+  true` means bringing one costs `upgrade_cost`; `fare.carry_on_fee` is used
+  only when the airline sells the carry-on separately.
 
 Each flight in `flights[]` carries a `booking_url` that deep-links directly to
 that specific flight's booking page on Google Flights (pre-loaded itinerary, no
@@ -208,7 +285,12 @@ Find the cheapest travel dates between two airports within a date range.
 ```
 
 Each date result carries a `booking_url` deep-linking to Google Flights for
-that specific date (and return date for round trips).
+that specific date (and return date for round trips), plus `price_level`
+(`low` / `typical` / `high`) and `typical_range` from that date's own price
+insights. Every date is either priced or listed in `skipped_dates` with a
+reason — `no_flights`, `failed` (its page did not load even after a retry, so
+this says nothing about flights), `beyond_booking_window` or `not_attempted`.
+`price_insights` is Google's full panel for the cheapest date.
 
 ### `search_explore`
 
@@ -329,7 +411,7 @@ find out where (and at what price) a specific flight can be booked.
 | `infants_in_seat` | int | No | 0 | Number of infants (under 2) occupying their own seat |
 | `infants_on_lap` | int | No | 0 | Number of lap infants (under 2, no seat) — cannot exceed `passengers` |
 | `airlines` | list | No | null | Filter by airline codes (e.g., ['BA', 'AA']) |
-| `exclude_basic_economy` | bool | No | false | Exclude basic economy fares. **Currently ignored by the search transport** (logged as a warning). |
+| `exclude_basic_economy` | bool | No | false | Price each flight at its cheapest non-basic fare |
 | `departure_window` | string | No | null | Time window in 'HH-HH' format (e.g., '6-20') |
 | `sort_by` | string | No | CHEAPEST | Sort order — matters when `flight_numbers` is omitted |
 | `exclude_airlines` | list | No | null | Airline IATA codes to **exclude** |
@@ -337,8 +419,8 @@ find out where (and at what price) a specific flight can be booked.
 | `min_layover` / `max_layover` | int | No | null | Layover duration bounds (minutes) |
 | `top_n` | int | No | 5 | Round-trip only: outbound options the re-run search expands into return-flight combinations (1-10) |
 | `emissions` | string | No | ALL | ALL or LESS. **Currently ignored by the search transport** (logged as a warning). |
-| `checked_bags` | int | No | 0 | Checked bags included in price (0–2). **Currently ignored by the search transport** (logged as a warning). |
-| `carry_on` | bool | No | false | Include carry-on bag fee in price. **Currently ignored by the search transport** (logged as a warning). |
+| `checked_bags` | int | No | 0 | Checked bags whose fees to include in the price (0-2; Google prices at most 1) |
+| `carry_on` | bool | No | false | Include a carry-on bag's fee in the price |
 | `currency` | string | No | null | ISO 4217 currency code (`curr=`) |
 | `language` | string | No | null | BCP-47 language code (`hl=`) |
 | `country` | string | No | null | ISO 3166-1 alpha-2 country (`gl=`) |

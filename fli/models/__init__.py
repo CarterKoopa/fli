@@ -5,6 +5,7 @@ from .google_flights import (
     Amenities,
     BagsFilter,
     BookingOption,
+    BookingWindow,
     Currency,
     DateSearchFilters,
     EmissionsFilter,
@@ -14,6 +15,7 @@ from .google_flights import (
     ExploreRegion,
     ExploreResult,
     ExploreSearchFilters,
+    FareDetails,
     FlightLeg,
     FlightResult,
     FlightSearchFilters,
@@ -23,7 +25,10 @@ from .google_flights import (
     MaxStops,
     PassengerInfo,
     PowerType,
+    PriceInsights,
+    PriceLevel,
     PriceLimit,
+    PricePoint,
     SeatQuality,
     SeatType,
     SortBy,
@@ -35,6 +40,11 @@ from .google_flights import (
 from .names import display_name
 
 __all__ = [
+    "BookingWindow",
+    "FareDetails",
+    "PriceInsights",
+    "PriceLevel",
+    "PricePoint",
     "display_name",
     "Airline",
     "Airport",

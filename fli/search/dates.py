@@ -7,14 +7,15 @@ It is intended to be used for finding the cheapest dates to fly, not the cheapes
 
 import logging
 import threading
+import time
 from copy import deepcopy
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any, NamedTuple
 
 from pydantic import BaseModel
 
 from fli.core import extract_currency_from_price_token
-from fli.models import DateSearchFilters, FlightResult, PassengerInfo
+from fli.models import DateSearchFilters, FlightResult, PassengerInfo, PriceInsights, PriceLevel
 from fli.models.google_flights.base import (
     MAX_DAYS_AHEAD,
     TripType,
@@ -22,7 +23,7 @@ from fli.models.google_flights.base import (
     latest_searchable_date,
 )
 from fli.search._concurrency import parallel_map
-from fli.search._decoders import parse_flight_row
+from fli.search._decoders import parse_flight_row, parse_price_insights
 from fli.search._tfs import (
     apply_client_side_filters,
     build_tfs,
@@ -31,7 +32,13 @@ from fli.search._tfs import (
     unsupported_filters,
 )
 from fli.search.client import get_client
-from fli.search.exceptions import SearchClientError, SearchParseError
+from fli.search.exceptions import (
+    SearchClientError,
+    SearchConnectionError,
+    SearchParseError,
+    SearchRejectedError,
+    SearchTimeoutError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -147,11 +154,30 @@ class _SweepHealth:
 
 
 class DatePrice(BaseModel):
-    """Flight price for a specific date."""
+    """Flight price for a specific date.
+
+    ``price_level`` places ``price`` against Google's usual range for that
+    date's search (``typical_low``-``typical_high``, from the page's "Price
+    insights" panel): below it is ``LOW``, above it ``HIGH``. It is worked
+    out from this price rather than copied from Google's own verdict, which
+    is about the cheapest flight on the page and would ignore an airline or
+    time filter fli applied afterwards.
+    """
 
     date: tuple[datetime] | tuple[datetime, datetime]
     price: float
     currency: str | None = None
+    price_level: PriceLevel | None = None
+    typical_low: float | None = None
+    typical_high: float | None = None
+
+
+class SkippedDate(NamedTuple):
+    """A date in the range that came back without a price, and why."""
+
+    date: date
+    reason: str  # "no_flights" | "failed" | "beyond_booking_window" | "not_attempted"
+    detail: str | None = None
 
 
 class _DateOutcome(NamedTuple):
@@ -185,6 +211,51 @@ class _DateOutcome(NamedTuple):
     attempted: bool = True
     rows_before_filters: int | None = None
     beyond_window: bool = False
+    insights: PriceInsights | None = None
+    retryable: bool = False
+
+
+# A sweep retries at most this many transiently failed dates, after a pause.
+# More than that means the client is being refused broadly, and a second pass
+# would only add to it.
+MAX_DATE_RETRIES = 15
+DATE_RETRY_DELAY = 5.0
+
+# Indirection so tests can skip the pause.
+_sleep = time.sleep
+
+
+def _is_transient(exc: BaseException) -> bool:
+    """Whether a date's failure may clear on its own (worth one more try)."""
+    if isinstance(exc, SearchRejectedError):
+        return exc.retryable
+    return isinstance(exc, SearchTimeoutError | SearchConnectionError)
+
+
+def _level(price: float, low: float | None, high: float | None) -> PriceLevel | None:
+    if low is None or high is None:
+        return None
+    if price < low:
+        return PriceLevel.LOW
+    if price > high:
+        return PriceLevel.HIGH
+    return PriceLevel.TYPICAL
+
+
+def _skipped_dates(outcomes: list[_DateOutcome], days: list[datetime]) -> list[SkippedDate]:
+    skipped = []
+    for outcome, day in zip(outcomes, days, strict=True):
+        if outcome.price is not None:
+            continue
+        if outcome.beyond_window:
+            skipped.append(SkippedDate(day.date(), "beyond_booking_window"))
+        elif outcome.failure:
+            skipped.append(SkippedDate(day.date(), "failed", outcome.failure))
+        elif outcome.attempted:
+            skipped.append(SkippedDate(day.date(), "no_flights"))
+        elif day.date() >= earliest_searchable_date():
+            skipped.append(SkippedDate(day.date(), "not_attempted"))
+    return skipped
 
 
 def _reasons(failed: list[_DateOutcome]) -> list[str]:
@@ -248,6 +319,8 @@ class SearchDates:
         # Set at the start of every search() call — see the
         # sparse_passenger_mix property.
         self._sparse_passenger_mix: bool = False
+        self._skipped_dates: list[SkippedDate] = []
+        self._price_insights: PriceInsights | None = None
 
     @property
     def sparse_passenger_mix(self) -> bool:
@@ -305,6 +378,8 @@ class SearchDates:
         # Reset before any code below can raise, so a search that raises
         # never leaves a stale True from an earlier call on this instance.
         self._sparse_passenger_mix = False
+        self._skipped_dates = []
+        self._price_insights = None
 
         dropped = unsupported_filters(filters)
         if dropped:
@@ -346,17 +421,19 @@ class SearchDates:
         # up to nine HTTP requests once the client's retries and the page
         # retry multiply. Queued dates check it before spending anything.
         health = _SweepHealth(SWEEP_FAILURE_THRESHOLD)
-        outcomes = parallel_map(
-            lambda task: self._price_one_date(
+
+        def price(task):
+            return self._price_one_date(
                 task[0],
                 task[1],
                 currency=currency,
                 language=language,
                 country=country,
                 health=health,
-            ),
-            tasks,
-        )
+            )
+
+        outcomes = parallel_map(price, tasks)
+        outcomes = self._retry_transient(outcomes, tasks, price)
         beyond_window = sum(1 for o in outcomes if o.beyond_window)
         if beyond_window:
             logger.warning(
@@ -366,11 +443,59 @@ class SearchDates:
                 len(tasks),
                 MAX_DAYS_AHEAD,
             )
+        self._skipped_dates = _skipped_dates(outcomes, [day for _, day in tasks])
+        priced = [o for o in outcomes if o.price is not None and o.insights is not None]
+        if priced:
+            self._price_insights = min(priced, key=lambda o: o.price.price).insights
         result = self._collect(outcomes, len(tasks), skipped=health.skipped)
         self._sparse_passenger_mix = self._warn_if_sparse_passenger_mix(
             outcomes, result, filters.passenger_info
         )
         return result
+
+    @property
+    def skipped_dates(self) -> list[SkippedDate]:
+        """Dates the last :meth:`search` returned no price for, with the reason.
+
+        A sweep never drops a date silently: each one is either priced or
+        listed here as ``no_flights`` (the page loaded with nothing matching),
+        ``failed`` (the page did not load, even after the retry pass),
+        ``beyond_booking_window`` or ``not_attempted`` (the circuit breaker
+        stopped the sweep first). Past dates are not listed.
+        """
+        return self._skipped_dates
+
+    @property
+    def price_insights(self) -> PriceInsights | None:
+        """The "Price insights" panel of the cheapest date in the last :meth:`search`."""
+        return self._price_insights
+
+    @staticmethod
+    def _retry_transient(
+        outcomes: list[_DateOutcome],
+        tasks: list,
+        price: Any,
+    ) -> list[_DateOutcome]:
+        """Give dates lost to a transient failure one more, slower try.
+
+        Google's intermittent error 13 clusters under the sweep's own burst,
+        so a date can exhaust its page retries while its neighbours load.
+        Once the burst is over those dates usually load. Only runs when some
+        date did load — a sweep where nothing loaded is blocked, and the
+        breaker / ``_collect`` already decide that — and only for up to
+        :data:`MAX_DATE_RETRIES` dates, two at a time.
+        """
+        retry = [i for i, o in enumerate(outcomes) if o.failure and o.retryable]
+        loaded = any(o.attempted and not o.failure for o in outcomes)
+        if not retry or not loaded or len(retry) > MAX_DATE_RETRIES:
+            return outcomes
+        logger.info("Retrying %d date(s) that failed transiently", len(retry))
+        _sleep(DATE_RETRY_DELAY)
+        again = parallel_map(price, [tasks[i] for i in retry], max_workers=2)
+        outcomes = list(outcomes)
+        for index, outcome in zip(retry, again, strict=True):
+            outcomes[index] = outcome
+        return outcomes
 
     @staticmethod
     def _warn_if_sparse_passenger_mix(
@@ -730,18 +855,30 @@ class SearchDates:
             # timeout, a reset connection) tells us nothing about the dates
             # that have not been tried, unlike a page served without its
             # payload. See SWEEP_FAILURE_THRESHOLD.
-            return _DateOutcome(failure=f"{type(exc).__name__}: {exc}", error=exc)
+            return _DateOutcome(
+                failure=f"{type(exc).__name__}: {exc}",
+                error=exc,
+                retryable=_is_transient(exc),
+            )
 
+        insights = parse_price_insights(payload, currency)
         if not prices:
-            return _DateOutcome(rows_before_filters=len(raw_flights))
+            return _DateOutcome(rows_before_filters=len(raw_flights), insights=insights)
 
+        cheapest = min(prices)
+        low = insights.typical_low if insights else None
+        high = insights.typical_high if insights else None
         return _DateOutcome(
             price=DatePrice(
                 date=tuple(dates),
-                price=min(prices),
+                price=cheapest,
                 currency=currency,
+                price_level=_level(cheapest, low, high),
+                typical_low=low,
+                typical_high=high,
             ),
             rows_before_filters=len(raw_flights),
+            insights=insights,
         )
 
     @staticmethod
