@@ -14,7 +14,7 @@ Use this skill when the goal is to install Fli and use its CLI or MCP server cor
 
 The primary path is:
 
-1. install with `pipx install flights`
+1. install with `pipx install 'flights[mcp]'`
 2. use `fli` for terminal searches
 3. use `fli-mcp` for Claude Desktop or other STDIO MCP clients
 4. use `fli-mcp-http` only when an HTTP MCP endpoint is specifically needed
@@ -35,7 +35,7 @@ For this skill, focus on the CLI and MCP server first.
 
 ## Core install rule
 
-If the user wants to use Fli as a tool, recommend `pipx install flights`.
+If the user wants to use Fli as a tool, recommend `pipx install 'flights[mcp]'`.
 
 Why:
 
@@ -56,13 +56,13 @@ Only fall back to `pip install flights` or `uvx` when:
 ```bash
 python3 -m pip install --user pipx
 python3 -m pipx ensurepath
-pipx install flights
+pipx install 'flights[mcp]'
 ```
 
 If `pipx` is already installed, skip directly to:
 
 ```bash
-pipx install flights
+pipx install 'flights[mcp]'
 ```
 
 ### Verify installation
@@ -75,7 +75,7 @@ fli-mcp --help
 which fli-mcp
 ```
 
-If the commands are not found after `pipx install flights`, have the user run:
+If the commands are not found after `pipx install 'flights[mcp]'`, have the user run:
 
 ```bash
 python3 -m pipx ensurepath
@@ -85,7 +85,7 @@ Then restart the terminal session.
 
 ## What the install provides
 
-After `pipx install flights`, these commands should be available:
+After `pipx install 'flights[mcp]'`, these commands should be available:
 
 - `fli` - main CLI for flight searches
 - `fli-mcp` - MCP server over STDIO
@@ -246,7 +246,7 @@ Example:
 
 ### If the user asks to install Fli
 
-Give them the `pipx install flights` path first.
+Give them the `pipx install 'flights[mcp]'` path first.
 
 ### If the user asks how to use the command line tool
 
@@ -327,4 +327,4 @@ Use product docs for examples and onboarding. Use the actual installed command n
 
 ## Summary
 
-The default recommendation is `pipx install flights`. After that, use `fli` for terminal searches, `fli-mcp` for Claude Desktop and other STDIO MCP clients, and `fli-mcp-http` only when an HTTP MCP endpoint is specifically needed.
+The default recommendation is `pipx install 'flights[mcp]'`. After that, use `fli` for terminal searches, `fli-mcp` for Claude Desktop and other STDIO MCP clients, and `fli-mcp-http` only when an HTTP MCP endpoint is specifically needed.

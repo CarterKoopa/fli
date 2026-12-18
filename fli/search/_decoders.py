@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import logging
 import math
-from datetime import datetime
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from fli.core import extract_currency_from_price_token
@@ -31,6 +31,12 @@ from fli.models import (
     SeatType,
 )
 from fli.models.google_flights.explore import KG_MID_PREFIXES
+from fli.models.google_flights.insights import (
+    BookingWindow,
+    PriceInsights,
+    PriceLevel,
+    PricePoint,
+)
 from fli.search._helpers import as_bool, as_int, as_non_negative_int, as_str, safe_get
 
 logger = logging.getLogger(__name__)
@@ -50,6 +56,7 @@ def parse_flight_row(row: list) -> FlightResult:
     """
     detail = row[0]
     price, currency = _parse_price_info(row)
+    checked_included, carry_on_included = _parse_bags_included(row)
 
     raw_legs = detail[2] or []
     legs = [_parse_leg(fl) for fl in raw_legs]
@@ -80,7 +87,19 @@ def parse_flight_row(row: list) -> FlightResult:
         primary_airline=primary_airline,
         primary_airline_name=primary_airline_name,
         booking_token=as_str(safe_get(row, 8)),
+        checked_bags_included=checked_included,
+        carry_on_bags_included=carry_on_included,
     )
+
+
+def _parse_bags_included(row: list) -> tuple[int | None, int | None]:
+    """Read ``row[4][6]`` = ``[checked, carry-on]`` bags the fare includes.
+
+    Matched 2026-11-24 against the page's per-row label ("1 carry-on bag
+    included. 2 checked bags included." reads ``[2, 1]``).
+    """
+    pair = safe_get(safe_get(row, 4), 6)
+    return as_non_negative_int(safe_get(pair, 0)), as_non_negative_int(safe_get(pair, 1))
 
 
 def _parse_leg(fl: list) -> FlightLeg:
@@ -783,3 +802,111 @@ def merge_explore_payloads(
         price_slider_max=meta.get("price_slider_max"),
         destinations=merged,
     )
+
+
+# ---------------------------------------------------------------------------
+# Price insights (search page ``ds:1[5]``)
+# ---------------------------------------------------------------------------
+
+# ``ds:1[5][0]``: 1 below Google's usual range, 2-4 inside it, 5 above it.
+_PRICE_LEVELS = {
+    1: PriceLevel.LOW,
+    2: PriceLevel.TYPICAL,
+    3: PriceLevel.TYPICAL,
+    4: PriceLevel.TYPICAL,
+    5: PriceLevel.HIGH,
+}
+
+
+def _boxed_price(node: Any) -> float | None:
+    """Read Google's ``[null, amount]`` price box."""
+    value = _as_float(safe_get(node, 1))
+    return value if value is not None and value >= 0 else None
+
+
+def _ymd(node: Any) -> date | None:
+    if not (isinstance(node, list) and len(node) >= 3):
+        return None
+    try:
+        return date(int(node[0]), int(node[1]), int(node[2]))
+    except (TypeError, ValueError):
+        return None
+
+
+def _history_day(timestamp_ms: Any) -> date | None:
+    """Turn a history point's timestamp into the day it records.
+
+    Points are local midnights (05:00 UTC for a US search), so rounding to
+    the nearest UTC day keeps the date right for any offset from UTC-12 to
+    UTC+12 rather than slipping a day east of Greenwich.
+    """
+    if isinstance(timestamp_ms, bool) or not isinstance(timestamp_ms, int | float):
+        return None
+    try:
+        moment = datetime.fromtimestamp(timestamp_ms / 1000, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+    return (moment + timedelta(hours=12)).date()
+
+
+def parse_price_insights(payload: Any, currency: str | None = None) -> PriceInsights | None:
+    """Decode the "Price insights" panel a search page inlines at ``ds:1[5]``.
+
+    Slots, each checked against the rendered panel on 2026-11-24:
+
+    * ``[0]`` price level (see :data:`_PRICE_LEVELS`), ``[1]`` the current
+      price ("$179 is typical"), ``[4]``/``[5]`` the usual range ("usually
+      cost between $70-210").
+    * ``[10][0]`` the price history: ``[timestamp_ms, price]`` per day.
+    * ``[13]`` when present, the cheapest time to book: two
+      ``[[y, m, d], days_before_departure, unit]`` bounds, then
+      ``[[today], days_until_departure]`` and ``[null, average_savings]``
+      ("usually now, until Dec 31 ... $26 cheaper on average"). Round trips
+      and some routes have none.
+
+    Total by construction: anything absent or oddly shaped decodes to
+    ``None`` rather than raising, and a page with no panel returns ``None``.
+    """
+    block = safe_get(payload, 5)
+    if not isinstance(block, list) or not block:
+        return None
+
+    history: list[PricePoint] = []
+    series = safe_get(safe_get(block, 10), 0)
+    if isinstance(series, list):
+        for point in series:
+            day = _history_day(safe_get(point, 0))
+            price = _as_float(safe_get(point, 1))
+            if day is not None and price is not None and price >= 0:
+                history.append(PricePoint(date=day, price=price))
+
+    booking_window = None
+    days_until_departure = None
+    window = safe_get(block, 13)
+    if isinstance(window, list):
+        start, end = safe_get(window, 0), safe_get(window, 1)
+        start_date, end_date = _ymd(safe_get(start, 0)), _ymd(safe_get(end, 0))
+        if start_date is not None and end_date is not None:
+            booking_window = BookingWindow(
+                start_date=start_date,
+                end_date=end_date,
+                days_before_departure_start=as_non_negative_int(safe_get(start, 1)),
+                days_before_departure_end=as_non_negative_int(safe_get(end, 1)),
+                average_savings=_boxed_price(safe_get(window, 3)),
+            )
+        days_until_departure = as_non_negative_int(safe_get(safe_get(window, 2), 1))
+
+    level = safe_get(block, 0)
+    insights = PriceInsights(
+        current_price=_boxed_price(safe_get(block, 1)),
+        price_level=_PRICE_LEVELS.get(level) if isinstance(level, int) else None,
+        typical_low=_boxed_price(safe_get(block, 4)),
+        typical_high=_boxed_price(safe_get(block, 5)),
+        history=history,
+        booking_window=booking_window,
+        days_until_departure=days_until_departure,
+        currency=currency,
+    )
+    if insights.current_price is None and not history and insights.typical_low is None:
+        return None
+    return insights

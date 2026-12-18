@@ -120,3 +120,44 @@ def pytest_collection_modifyitems(config, items) -> None:
     elif not config.getoption("--all"):
         # Remove fuzz tests from normal runs
         items[:] = [item for item in items if not item.get_closest_marker("fuzz")]
+
+
+@pytest.fixture(autouse=True)
+def _offline_fare_reprices_and_no_retry_pauses(request, monkeypatch):
+    """Keep offline tests offline and fast around the re-pricing paths.
+
+    Many MCP/CLI tests patch only ``SearchFlights.search``; without this the
+    fare-details re-price (``SearchFlights.fetch_page``) would reach Google
+    from a unit test. It returns no rows instead — the fields come back
+    unknown — unless a test supplies its own fake. The date sweep's and the
+    re-price's retry pauses are skipped the same way. ``live`` tests are left
+    untouched.
+    """
+    if request.node.get_closest_marker("live") is not None:
+        return
+    from fli.search import dates as dates_module
+    from fli.search import fares as fares_module
+    from fli.search.flights import SearchFlights
+
+    monkeypatch.setattr(SearchFlights, "fetch_page", lambda self, *a, **k: None)
+    monkeypatch.setattr(dates_module, "_sleep", lambda _: None)
+    monkeypatch.setattr(fares_module, "_sleep", lambda _: None)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_page_pacing(request):
+    """Give every test its own page governor and cache.
+
+    Offline tests get neither pacing (it would sleep in real time) nor a
+    cache (a page one test served would leak into the next test that builds
+    the same URL). Live tests keep the real defaults, so the live suite
+    paces itself the way a user's process does.
+    """
+    from fli.search import _pacing
+
+    if request.node.get_closest_marker("live") is None:
+        _pacing.reset(rate=0, cache_ttl=0)
+    else:
+        _pacing.reset()
+    yield
+    _pacing.reset()

@@ -21,6 +21,7 @@ from fli.models import (
     FlightResult,
     FlightSearchFilters,
     PassengerInfo,
+    PriceInsights,
     SeatType,
 )
 from fli.models.google_flights.base import SortBy, TripType
@@ -29,6 +30,7 @@ from fli.search._decoders import (
     _try_parse_booking_row,  # noqa: F401 — back-compat re-export for tests
     parse_booking_chunk,
     parse_flight_row,
+    parse_price_insights,
 )
 from fli.search._tfs import (
     apply_client_side_filters,
@@ -41,7 +43,8 @@ from fli.search._urls import with_locale_params
 from fli.search._urls import with_locale_params as _with_locale_params  # noqa: F401
 from fli.search._wire import iter_wrb_chunks
 from fli.search.client import get_client
-from fli.search.exceptions import SearchParseError
+from fli.search.exceptions import SearchClientError, SearchParseError
+from fli.search.fares import itinerary_price, parse_baggage_policies
 
 logger = logging.getLogger(__name__)
 
@@ -182,6 +185,65 @@ class SearchFlights:
         # Set at the start of every search() call — see the
         # sparse_passenger_mix property.
         self._sparse_passenger_mix: bool = False
+        # Set by every search() call from its first page — see price_insights.
+        self._price_insights: PriceInsights | None = None
+        # Outbounds whose return page failed on the last search() — see
+        # unexpanded_outbounds. Expansion workers add to it under the lock.
+        self._unexpanded_outbounds = 0
+        self._lock = threading.Lock()
+        self._baggage_policies: dict[str, str] = {}
+
+    @property
+    def baggage_policies(self) -> dict[str, str]:
+        """Airline IATA code -> that airline's own baggage-policy page.
+
+        From the last :meth:`search`'s first page (``ds:1[11]``), covering
+        the carriers in its results. Empty when the page listed none.
+        """
+        return self._baggage_policies
+
+    def fetch_page(
+        self,
+        filters: FlightSearchFilters,
+        *,
+        currency: str | None = None,
+        language: str | None = None,
+        country: str | None = None,
+    ) -> list[FlightResult] | None:
+        """Fetch and decode exactly one search page for ``filters``.
+
+        No round-trip expansion: with an outbound selected in
+        ``filters.flight_segments[0].selected_flight`` this is that
+        outbound's return page, each row priced as the pairing's total.
+        Used to re-price the pages behind a search's results (see
+        :func:`fli.search.fares.fetch_fare_details`). Does not touch the
+        state :meth:`search` records.
+        """
+        return self._fetch_flights(
+            filters, currency=currency, language=language, country=country, capture_session=False
+        )
+
+    @property
+    def unexpanded_outbounds(self) -> int:
+        """How many outbound options the last round-trip search could not pair.
+
+        Their return page failed to load (each is retried first), so their
+        pairings are missing from the results rather than failing the whole
+        search. Zero for one-way searches and complete round trips.
+        """
+        return self._unexpanded_outbounds
+
+    @property
+    def price_insights(self) -> PriceInsights | None:
+        """Google's "Price insights" panel for the most recent :meth:`search`.
+
+        Read from the search's first page (for a round trip, the outbound
+        page, whose panel prices the whole trip), so it costs no extra
+        request. ``None`` when the page carried no panel. Reset at the start
+        of every :meth:`search` call; the same single-search caveat as
+        :attr:`sparse_passenger_mix` applies.
+        """
+        return self._price_insights
 
     @property
     def sparse_passenger_mix(self) -> bool:
@@ -255,6 +317,9 @@ class SearchFlights:
         # Reset before any code below can raise, so a search that raises
         # never leaves a stale True from an earlier call on this instance.
         self._sparse_passenger_mix = False
+        self._price_insights = None
+        self._unexpanded_outbounds = 0
+        self._baggage_policies = {}
 
         if not isinstance(top_n, int) or isinstance(top_n, bool) or not 1 <= top_n <= 10:
             raise ValueError(
@@ -290,6 +355,12 @@ class SearchFlights:
         )
         if not combos:
             self._warn_if_sparse_passenger_mix(filters, tracker)
+        elif filters.sort_by == SortBy.CHEAPEST:
+            # Each outbound's return rows were sorted on their own; the true
+            # trip price is the return row's (see itinerary_price), so a
+            # pricier pairing of a cheap outbound must not outrank a cheaper
+            # pairing of the next one. Stable, so ties keep outbound order.
+            combos.sort(key=lambda c: (itinerary_price(c) is None, itinerary_price(c) or 0.0))
         return combos
 
     def _warn_if_sparse_passenger_mix(
@@ -395,6 +466,11 @@ class SearchFlights:
                 f"Parsed 0/{len(flights_raw)} flight rows — "
                 f"Google response shape may have changed (sample reasons: {sample})"
             )
+
+        if capture_session:
+            requested = currency or next((f.currency for f in flights if f.currency), None)
+            self._price_insights = parse_price_insights(inner, requested)
+            self._baggage_policies = parse_baggage_policies(inner)
 
         if tracker is not None:
             tracker.record(len(flights))
@@ -687,17 +763,27 @@ class SearchFlights:
         # mutable shared state.
         candidates = list(flights[:top_n])
 
+        failures: list[BaseException] = []
+
         def expand(outbound: FlightResult):
             next_filters = deepcopy(filters)
             next_filters.flight_segments[selected_count].selected_flight = outbound
-            sub_flights = self._fetch_flights(
-                next_filters,
-                currency=currency,
-                language=language,
-                country=country,
-                capture_session=False,
-                tracker=tracker,
-            )
+            try:
+                sub_flights = self._fetch_flights(
+                    next_filters,
+                    currency=currency,
+                    language=language,
+                    country=country,
+                    capture_session=False,
+                    tracker=tracker,
+                )
+            except SearchClientError as exc:
+                # One outbound's return page failing (Google's intermittent
+                # error 13, a payload-less page) must not sink the other
+                # pairings; only a total loss is an error.
+                logger.warning("Could not load return flights for one outbound: %s", exc)
+                failures.append(exc)
+                return outbound, None
             if sub_flights is None:
                 return outbound, None
             # If more segments remain unselected (multi-city ≥ 3), keep
@@ -716,6 +802,10 @@ class SearchFlights:
             return outbound, sub_flights
 
         expansions = parallel_map(expand, candidates)
+        if failures and len(failures) == len(candidates):
+            raise failures[0]
+        with self._lock:
+            self._unexpanded_outbounds += len(failures)
 
         combos: list[tuple[FlightResult, ...]] = []
         for outbound, next_results in expansions:

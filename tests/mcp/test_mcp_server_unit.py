@@ -30,7 +30,7 @@ from tests.search.test_parse_flights_data import _leg, _row
 
 # The tool calls below pass fixed travel dates; pin the models' clock so they
 # stay in the future no matter when the suite runs.
-PINNED_TODAY = "2026-01-01"
+PINNED_TODAY = "2026-09-01"
 
 
 @pytest.fixture(autouse=True)
@@ -859,14 +859,34 @@ class TestDateSearchCapSurfacing:
         params = DateSearchParams(
             origin="JFK",
             destination="LHR",
-            start_date="2026-02-01",
-            end_date="2026-12-01",
+            start_date="2026-10-01",
+            end_date="2027-03-01",
         )
         result = _execute_date_search(params)
 
         assert result["success"] is False
         assert "93-date limit" in result["error"]
         assert result["dates"] == []
+
+    def test_reversed_range_reports_the_range_searched(self, monkeypatch):
+        """The model swaps a reversed start/end; the response must not echo it backwards."""
+        from fli.mcp.server import DateSearchParams, _execute_date_search
+
+        seen = {}
+
+        def _fake(self, filters, **kwargs):
+            seen["range"] = (filters.from_date, filters.to_date)
+
+        monkeypatch.setattr("fli.mcp.server.SearchDates.search", _fake)
+        result = _execute_date_search(
+            DateSearchParams(
+                origin="JFK", destination="LHR", start_date="2026-12-10", end_date="2026-12-01"
+            )
+        )
+
+        assert seen["range"] == ("2026-12-01", "2026-12-10")
+        assert result["success"] is True
+        assert result["date_range"] == "2026-12-01 to 2026-12-10"
 
     def test_budget_window_prompt_default_range_fits_under_the_cap(self):
         """The prompt's default window must not suggest an over-cap search."""

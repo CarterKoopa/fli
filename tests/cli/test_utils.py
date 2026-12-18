@@ -287,13 +287,18 @@ def test_display_multi_city_three_legs():
 
 
 def test_display_round_trip_price_asymmetric():
-    """When leg prices differ, total should be the outbound price, not the sum."""
-    outbound = _make_flight_result(price=400.0)
-    return_flight = _make_flight_result(price=350.0)
+    """The total is the return row's pairing price, not the outbound's "from" price or a sum.
+
+    On the page an outbound row reads "from $350" (its cheapest pairing) and
+    each return row is that exact pairing's total ("$400 round trip total").
+    """
+    outbound = _make_flight_result(price=350.0)
+    return_flight = _make_flight_result(price=400.0)
 
     output = _capture_display([(outbound, return_flight)])
 
     assert "$400.00" in output
+    assert "$350.00" not in output
     assert "$750.00" not in output
 
 
@@ -588,3 +593,15 @@ def test_format_airport_does_not_repeat_the_disambiguation_code():
 
     assert format_airport(Airport.OKA) == "OKA (Naha Airport)"
     assert format_airport(Airport.JFK).startswith("JFK (John F Kennedy")
+
+
+def test_date_chart_labels_line_up_with_their_prices():
+    """Each x tick must sit on its own date's point (plotext numbers a bare y from 1)."""
+    import plotext as plt
+
+    dates = [DatePrice(date=(datetime(2026, 12, day),), price=100.0 + day) for day in (1, 2, 3)]
+    with patch.object(plt, "show"):
+        _capture_date_display(dates, TripType.ONE_WAY)
+        rendered = plt.build()
+    tick_row = next(line for line in rendered.splitlines() if "12/02" in line)
+    assert "12/01" in tick_row, "the first date's label must be drawn"

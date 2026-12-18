@@ -18,7 +18,7 @@ flights, find the best deals, and filter results with ease.
 ## MCP Server
 
 ```bash
-pipx install flights
+pipx install 'flights[mcp]'  # the [mcp] extra pulls in the server's dependencies
 
 # Run the MCP server on STDIO
 fli-mcp
@@ -80,9 +80,21 @@ The MCP server provides these main tools:
 | `children`          | int    | Number of children (ages 2-11)                               |
 | `infants_in_seat`   | int    | Number of infants (under 2) occupying their own seat        |
 | `infants_on_lap`    | int    | Number of lap infants (under 2, no seat)                    |
+| `exclude_basic_economy` | bool | Price each flight at its cheapest non-basic fare         |
+| `checked_bags`      | int    | Checked bags whose fees to include in the price (Google prices at most 1) |
+| `carry_on`          | bool   | Include a carry-on bag's fee in the price                   |
+| `fare_details`      | bool   | Per-flight basic-economy flag, next-fare-up cost and bag fees (default true; up to 4x the page fetches) |
 
 > Total travelers (`passengers + children + infants_in_seat + infants_on_lap`) must be
 > between 1 and 9, and `infants_on_lap` cannot exceed `passengers`.
+>
+> Every response also carries `price_insights`: Google's "Price insights" panel
+> (whether the price is low / typical / high, the usual range, ~60 days of price
+> history, and the cheapest time to book), and `baggage_policies` links to each
+> airline's bag-fee page. Round-trip prices are the total for that exact
+> outbound + return pairing; pairings across two airlines are marked
+> `mixed_airlines` / `separate_tickets`. Large responses switch to a compact
+> one-line-per-direction form (`compact`, `max_results`).
 >
 > A round trip costs `1 + top_n` page fetches (one outbound search, plus one per
 > outbound candidate expanded into return flights), so `top_n` is capped at 10. Round-trip
@@ -209,12 +221,29 @@ blob keyed `ds:1`.
 
 What that means in practice:
 
-* **Three filters are not supported.** `emissions`, `bags` and
-  `exclude_basic_economy` have no `tfs` field and cannot be reconstructed from
-  the decoded rows, so they are dropped with a warning. Stops, cabin,
-  passengers, alliances and layover bounds ride in the request; airline
-  include/exclude, price cap, max duration and departure windows are applied to
-  the results after fetching.
+* **`emissions` is not supported.** It has no `tfs` field and cannot be
+  reconstructed from the decoded rows, so it is dropped with a warning. Stops,
+  cabin, passengers, alliances, layover bounds, priced-in bags and the
+  basic-economy exclusion ride in the request; airline include/exclude, price
+  cap, max duration and departure windows are applied to the results after
+  fetching.
+* **Google sometimes answers a search page with an error (code 13) instead of
+  results**, in clusters, more often after many searches from one IP in a short
+  time. To stay under that, fli lets a single search's pages go out at once but
+  paces sustained traffic (a burst of 30 pages, then 1.5 per second:
+  `FLI_PAGE_BURST`, `FLI_PAGE_RATE`), slows down further when pages are refused, pauses for a
+  cooldown after several refusals in a row rather than prolong them, and reuses
+  pages fetched in the last 10 minutes (`FLI_PAGE_CACHE_TTL`, seconds; `0`
+  turns it off). A refused search reports a retryable `rejected_error`; a round
+  trip keeps the pairings that loaded, and a date search retries failed dates
+  once and lists any it still could not price in `skipped_dates`.
+* **Fare class and bag fees are derived, not fetched.** Google returns them
+  only through the gated booking call, so `search_flights` (with
+  `fare_details`, on by default) re-runs the search with the page's own
+  "exclude basic economy" and Bags filters and compares prices per flight. It
+  costs up to 4x the page fetches. Google's "Price insights" panel (price
+  level, usual range, ~60-day history, cheapest time to book) is read from the
+  same page at no extra cost.
 * **Multi-city raises `SearchUnsupportedError`.** Google loads those results
   client-side through the gated RPC, so the page carries no rows to read.
   Search each leg separately.
@@ -608,7 +637,8 @@ const results = await new SearchFlights().search(filters, { currency: "USD" });
 
 `fli-js` uses the same search-page transport as the Python package (see
 [Search transport](#search-transport) above), with the same consequences:
-`emissions` / `bags` / `exclude_basic_economy` are dropped with a warning,
+`emissions` / `bags` / `exclude_basic_economy` are dropped with a warning
+(the Python package now encodes the last two),
 multi-city throws `SearchUnsupportedError`, `getBookingOptions` throws
 `SearchRejectedError`, date searches cost one page fetch per date and are
 capped at 93, and `FLI_SOCS_COOKIE` controls the consent cookie.

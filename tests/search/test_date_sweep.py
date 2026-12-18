@@ -164,7 +164,8 @@ class TestTotalFailureIsLoud:
 
         results = _search_with(_Flaky()).search(_filters(days=3))
         assert results is not None
-        assert len(results) == 2, "the two healthy dates should still be priced"
+        # The connection error is transient, so the retry pass prices it too.
+        assert len(results) == 3, "the blipped date should be recovered by the retry pass"
 
     def test_dates_without_flights_are_not_failures(self):
         """A page that parses but has no rows means "no flights", not a broken transport."""
@@ -379,6 +380,12 @@ class _Sequence(StubClient):
         return _Response(self.bodies[index])
 
 
+@pytest.fixture(autouse=True)
+def _no_date_retry_pause(monkeypatch):
+    """Skip the pause the sweep's retry pass takes before trying dates again."""
+    monkeypatch.setattr(dates_module, "_sleep", lambda _: None)
+
+
 @pytest.fixture
 def no_backoff(monkeypatch):
     """Record retry delays instead of sleeping them."""
@@ -580,9 +587,11 @@ class TestSweepCircuitBreaker:
 
         # Nothing aborted: the five blips cost their own dates, everything else
         # priced normally.
+        # Nothing aborted, and the retry pass then recovered the five blipped
+        # dates — they were transient, which is exactly what it is for.
         assert results is not None
-        assert len(results) == 20 - failures
-        assert client.calls == 20
+        assert len(results) == 20
+        assert client.calls == 20 + failures
 
     def test_a_wholly_dead_network_still_raises_at_the_end(self, no_backoff):
         """Not tripping is not the same as going quiet — the sweep still errors."""
@@ -838,3 +847,81 @@ class TestMostlyFailedSweepIsLoud:
         ]
         with pytest.raises(SearchClientError):
             dates_module.SearchDates._collect(outcomes, 7, skipped=0)
+
+
+class TestRetryPassAndSkippedDates:
+    """A sweep retries transiently failed dates once and never drops a date silently."""
+
+    def test_rejected_date_is_retried_after_the_burst(self):
+        from fli.search.exceptions import SearchRejectedError
+
+        good = _page([_row(120.0)])
+
+        class _RejectFirstThird(StubClient):
+            def get(self, url: str, **kwargs: Any) -> _Response:
+                with self._lock:
+                    self.calls += 1
+                    n = self.calls
+                if n == 3:
+                    raise SearchRejectedError(13, retryable=True)
+                return _Response(good)
+
+        search = _search_with(_RejectFirstThird())
+        results = search.search(_filters(days=4))
+        assert len(results) == 4
+        assert search.skipped_dates == []
+
+    def test_a_date_that_keeps_failing_is_listed_with_its_reason(self):
+        good = _page([_row(120.0)])
+
+        class _Dead(StubClient):
+            def get(self, url: str, **kwargs: Any) -> _Response:
+                with self._lock:
+                    self.calls += 1
+                    n = self.calls
+                if n == 1 or n == 4:  # the first date, and its retry
+                    raise SearchConnectionError("reset")
+                return _Response(good)
+
+        search = _search_with(_Dead())
+        results = search.search(_filters(days=3))
+        assert len(results) == 2
+        (skipped,) = search.skipped_dates
+        assert skipped.reason == "failed"
+        assert "reset" in skipped.detail
+
+    def test_dates_with_nothing_matching_are_listed_as_no_flights(self):
+        search = _search_with(StubClient(_page([])))
+        assert search.search(_filters(days=2)) is None
+        assert [s.reason for s in search.skipped_dates] == ["no_flights", "no_flights"]
+
+    def test_non_transient_failures_are_not_retried(self):
+        class _Broken(StubClient):
+            def get(self, url: str, **kwargs: Any) -> _Response:
+                with self._lock:
+                    self.calls += 1
+                    n = self.calls
+                if n == 1:
+                    raise ValueError("unparseable")
+                return _Response(_page([_row(100.0)]))
+
+        client = _Broken()
+        search = _search_with(client)
+        assert len(search.search(_filters(days=3))) == 2
+        assert client.calls == 3
+
+    def test_price_level_is_placed_against_the_dates_typical_range(self):
+        import json as _json
+        from pathlib import Path
+
+        block = _json.loads(
+            (
+                Path(__file__).parent / "fixtures" / "price_insights_jfk_lax_2027_01_20_oneway.json"
+            ).read_text()
+        )
+        page = as_search_page([None, None, [[_row(60.0)]], None, None, block])
+        search = _search_with(StubClient(page))
+        (only,) = search.search(_filters(days=1))
+        assert (only.typical_low, only.typical_high) == (70, 210)
+        assert only.price_level.value == "low"  # 60 < 70, whatever Google said of its own
+        assert search.price_insights.current_price == 179

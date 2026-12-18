@@ -32,8 +32,14 @@ from .explore import (
     ExploreSearchFilters,
 )
 from .flights import FlightSearchFilters
+from .insights import BookingWindow, FareDetails, PriceInsights, PriceLevel, PricePoint
 
 __all__ = [
+    "BookingWindow",
+    "FareDetails",
+    "PriceInsights",
+    "PriceLevel",
+    "PricePoint",
     "Airline",
     "Airport",
     "Alliance",

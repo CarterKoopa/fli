@@ -10,6 +10,7 @@ from .exceptions import (
     SearchUnsupportedError,
 )
 from .explore import SearchExplore
+from .fares import fetch_fare_details, itinerary_price
 from .flights import SearchFlights
 
 __all__ = [
@@ -17,6 +18,8 @@ __all__ = [
     "SearchDates",
     "SearchExplore",
     "DatePrice",
+    "fetch_fare_details",
+    "itinerary_price",
     "SearchClientError",
     "SearchTimeoutError",
     "SearchConnectionError",

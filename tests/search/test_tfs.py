@@ -7,6 +7,7 @@ Everything here is offline — no live API calls.
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime
 
 import pytest
@@ -15,6 +16,8 @@ from fli.models import (
     Airline,
     Airport,
     Alliance,
+    BagsFilter,
+    EmissionsFilter,
     FlightLeg,
     FlightResult,
     FlightSearchFilters,
@@ -535,8 +538,51 @@ class TestUnsupportedFilters:
 
     def test_names_filters_the_page_cannot_honour(self):
         spec = _filters([("JFK", "LAX", OUTBOUND_DATE)])
+        spec.emissions = EmissionsFilter.LESS
+        assert unsupported_filters(spec) == ["emissions"]
+
+    def test_bags_and_basic_economy_are_no_longer_unsupported(self):
+        spec = _filters([("JFK", "LAX", OUTBOUND_DATE)])
         spec.exclude_basic_economy = True
-        assert "exclude_basic_economy" in unsupported_filters(spec)
+        spec.bags = BagsFilter(checked_bags=1, carry_on=True)
+        assert unsupported_filters(spec) == []
+
+
+class TestBagsAndFareEncoding:
+    """Fields 13 and 25, matched byte-for-byte to the search page's own URLs.
+
+    Captured 2026-11-24 from Google Flights: adding one checked bag in the
+    Bags filter inserts ``6a 04 10 00 18 01`` between the cabin (field 9) and
+    the field 14 constant; "Economy (exclude Basic)" appends ``c8 01 01``.
+    """
+
+    def test_plain_search_carries_neither_field(self):
+        raw = _decode(build_tfs(_filters([("JFK", "LAX", OUTBOUND_DATE)])))
+        assert b"\x6a" not in raw.split(b"\x48\x01", 1)[1][:2]
+        assert not raw.endswith(b"\xc8\x01\x01")
+
+    def test_one_checked_bag_matches_the_browser_capture(self):
+        spec = _filters([("JFK", "LAX", OUTBOUND_DATE)])
+        spec.bags = BagsFilter(checked_bags=1)
+        assert b"\x48\x01\x6a\x04\x10\x00\x18\x01\x70\x01" in _decode(build_tfs(spec))
+
+    def test_carry_on_sits_in_field_13_2(self):
+        spec = _filters([("JFK", "LAX", OUTBOUND_DATE)])
+        spec.bags = BagsFilter(carry_on=True)
+        assert b"\x6a\x04\x10\x01\x18\x00" in _decode(build_tfs(spec))
+
+    def test_checked_bags_are_capped_at_one_with_a_warning(self, caplog):
+        spec = _filters([("JFK", "LAX", OUTBOUND_DATE)])
+        spec.bags = BagsFilter(checked_bags=2)
+        with caplog.at_level(logging.WARNING, logger="fli.search._tfs"):
+            raw = _decode(build_tfs(spec))
+        assert b"\x6a\x04\x10\x00\x18\x01" in raw
+        assert "at most 1 checked bag" in caplog.text
+
+    def test_exclude_basic_economy_appends_field_25(self):
+        spec = _filters([("JFK", "LAX", OUTBOUND_DATE)])
+        spec.exclude_basic_economy = True
+        assert _decode(build_tfs(spec)).endswith(b"\x98\x01\x02\xc8\x01\x01")
 
 
 class TestAllianceAndLayoverEncoding:
@@ -624,15 +670,22 @@ class TestFetchPayloadBlockedPages:
 
         monkeypatch.setattr(tfs_module, "_sleep", lambda _s: None)
 
-    def test_error_response_is_retried_and_named(self, caplog):
+    def test_error_response_is_retried_then_raised_as_retryable(self):
+        """Every attempt refused: a retryable rejection, not a silent None.
+
+        None would read as a consent page or a route with no flights; the
+        rejection tells the caller it was refused and may retry later.
+        """
         from fli.search._tfs import fetch_payload
+        from fli.search.exceptions import SearchRejectedError
 
         c = self._Client([(self.ERROR_RESPONSE, self.PAGE)])
-        with caplog.at_level("WARNING", logger="fli.search._tfs"):
-            assert fetch_payload(c, self.PAGE) is None
+        with pytest.raises(SearchRejectedError) as excinfo:
+            fetch_payload(c, self.PAGE)
+        assert excinfo.value.retryable is True
+        assert excinfo.value.code == 13
         assert c.calls == 3
         assert c.resets == []
-        assert "ErrorResponse" in caplog.text
 
     def test_error_response_then_good_page_recovers(self):
         from fli.search._tfs import fetch_payload

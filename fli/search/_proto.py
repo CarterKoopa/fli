@@ -250,9 +250,11 @@ def _to_urlsafe_b64(data: bytes) -> str:
 #
 #   1  = 28 (constant)          8  = passenger kind, repeated
 #   2  = 2 (constant)           9  = cabin class
-#   3  = segment, repeated      14 = 1 (constant)
-#   3.2  = departure date       16 = max-uint64 pin (deep links only)
-#   3.4  = selected leg, rep.   19 = 2 one-way / multi-city, 1 round-trip
+#   3  = segment, repeated      13 = bags priced in: 13.2 carry-ons, 13.3 checked
+#   3.2  = departure date       14 = 1 (constant)
+#   3.4  = selected leg, rep.   16 = max-uint64 pin (deep links only)
+#                               19 = 2 one-way / multi-city, 1 round-trip
+#                               25 = 1 excludes basic economy fares
 #   3.5  = stop ceiling
 #   3.6  = carrier include, repeated (IATA code or alliance name)
 #   3.7  = carrier exclude, repeated (same values as 3.6)
@@ -261,7 +263,14 @@ def _to_urlsafe_b64(data: bytes) -> str:
 #   3.17 = min layover minutes  3.18 = max layover minutes
 #
 # Reverse-engineered from live browser captures; see
-# ``.reverse-eng/notes/booking_results.md``.
+# ``.reverse-eng/notes/booking_results.md``. Fields 13 and 25 were captured
+# 2026-11-24 from the search page's Bags filter and its "Economy (exclude
+# Basic)" cabin option: with them set, every row's price includes that bag's
+# fee (13) or is the cheapest non-basic fare (25).
+
+# Google's Bags filter stops at one checked bag; field 13.3 = 2 prices the
+# same as 1 (measured 2026-11-24, EWR-SFO), so higher counts are capped.
+MAX_PRICED_CHECKED_BAGS = 1
 
 _MAX_U64 = (1 << 64) - 1
 
@@ -413,6 +422,9 @@ def encode_tfs_payload(
     passengers: Sequence[int] = (1,),
     seat: int = 1,
     pin_max_u64: bool = False,
+    carry_on_bags: int = 0,
+    checked_bags: int = 0,
+    exclude_basic_economy: bool = False,
 ) -> str:
     """Wrap encoded segments in the ``tfs`` envelope and base64 it.
 
@@ -431,6 +443,10 @@ def encode_tfs_payload(
         seat: Cabin class (1 = economy, 2 = premium, 3 = business, 4 = first).
         pin_max_u64: Emit the field 16 constant that booking deep links
             carry. The search page does not need it.
+        carry_on_bags: Carry-on bags to price in (field 13.2).
+        checked_bags: Checked bags to price in (field 13.3), capped at
+            :data:`MAX_PRICED_CHECKED_BAGS`.
+        exclude_basic_economy: Price only non-basic fares (field 25).
 
     Returns:
         URL-safe base64 string with padding stripped.
@@ -439,10 +455,18 @@ def encode_tfs_payload(
     payload = _varint_field(1, 28) + _varint_field(2, 2) + segments
     for kind in passengers:
         payload += _varint_field(8, kind)
-    payload += _varint_field(9, seat) + _varint_field(14, 1)
+    payload += _varint_field(9, seat)
+    checked_bags = min(checked_bags, MAX_PRICED_CHECKED_BAGS)
+    if carry_on_bags or checked_bags:
+        payload += _length_delim(
+            13, _varint_field(2, carry_on_bags) + _varint_field(3, checked_bags)
+        )
+    payload += _varint_field(14, 1)
     if pin_max_u64:
         payload += _length_delim(16, _varint_field(1, _MAX_U64))
     payload += _varint_field(19, 2 if is_one_way else 1)
+    if exclude_basic_economy:
+        payload += _varint_field(25, 1)
     return _to_urlsafe_b64(payload)
 
 

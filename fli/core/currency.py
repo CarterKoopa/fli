@@ -100,11 +100,19 @@ def extract_currency_from_price_token(token: str | None) -> str | None:
     return _decode_token(token) if token else None
 
 
+_TO_URLSAFE = str.maketrans("+/", "-_")
+
+
 @lru_cache(maxsize=256)
 def _decode_token(token: str) -> str | None:
     """Pure-function inner — guarded for None so the cache only sees ``str``."""
     try:
-        padded_token = token + ("=" * (-len(token) % 4))
+        # Rows carry standard base64 ("+" and "/"), not the URL-safe
+        # alphabet. urlsafe_b64decode still accepts those, but Python 3.15
+        # warns that a future version will discard them, which would mangle
+        # every such token; translating first keeps the decode exact.
+        normalized = token.translate(_TO_URLSAFE)
+        padded_token = normalized + ("=" * (-len(normalized) % 4))
         decoded = base64.urlsafe_b64decode(padded_token)
         return _extract_currency_from_message(decoded)
     except (UnicodeDecodeError, ValueError, base64.binascii.Error):

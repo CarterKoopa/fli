@@ -20,6 +20,7 @@ from fli.core.parsers import ParseError
 from fli.core.parsers import parse_airlines as core_parse_airlines
 from fli.core.parsers import parse_max_stops as core_parse_max_stops
 from fli.models import Airline, Airport, MaxStops, TripType, display_name
+from fli.search.fares import itinerary_price
 
 
 def validate_currency(
@@ -271,11 +272,12 @@ def serialize_flight_result(
     segments = list(flight_data)
 
     if len(segments) == 2:
-        # Round-trip: Google Flights returns the full RT price on the outbound leg.
+        # Round-trip: the return row is priced as this pairing's total; the
+        # outbound row only says what its cheapest pairing costs.
         outbound, return_flight = segments
         out = {
-            "price": outbound.price,
-            "currency": outbound.currency or default_currency,
+            "price": itinerary_price(flight_data),
+            "currency": return_flight.currency or outbound.currency or default_currency,
             "duration": outbound.duration + return_flight.duration,
             "stops": outbound.stops + return_flight.stops,
             "outbound": _serialize_flight_segment_result(outbound),
@@ -445,10 +447,10 @@ def display_flight_results(
         table.add_column("Label", style="blue")
         table.add_column("Value", style="green")
 
-        # Google Flights returns the full trip price on the outbound leg for round-trips,
-        # and on the final leg for multi-city trips.
-        price_segment = flight_segments[-1] if is_multi_city else flight_segments[0]
-        total_price = price_segment.price
+        # The final row is priced as the whole trip's total for this exact
+        # combination (round trip and multi-city alike); see itinerary_price.
+        price_segment = flight_segments[-1] if is_multi_leg else flight_segments[0]
+        total_price = itinerary_price(flight_data)
         table.add_row(
             "Total Price", format_price(total_price, price_segment.currency or default_currency)
         )
@@ -575,7 +577,9 @@ def display_date_results(
 
     # Render sparkline chart
     plt.clear_figure()
-    plt.plot(prices, marker="braille")
+    # Explicit 0-based x: plotext numbers a bare ``plot(y)`` from 1, which put
+    # each date label under the next day's price and dropped the first label.
+    plt.plot(list(range(len(prices))), prices, marker="braille")
     plt.title("Price Trend")
     plt.xlabel("Date")
     plt.ylabel(format_price_axis_label(date.currency or default_currency for date in sorted_dates))

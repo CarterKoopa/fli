@@ -453,7 +453,7 @@ def flights(
         typer.Option(
             "--exclude-basic",
             "-e",
-            help="Exclude basic economy fares. [currently ignored by the search transport]",
+            help="Exclude basic economy fares (price each flight at its cheapest non-basic fare).",
         ),
     ] = False,
     layover: Annotated[
@@ -479,8 +479,8 @@ def flights(
             "--bags",
             "-b",
             help=(
-                "Checked bags included in price (0, 1, or 2). "
-                "[currently ignored by the search transport]"
+                "Checked bags whose fees to include in the price (0, 1, or 2). "
+                "Google prices at most one, so 2 is priced as 1."
             ),
             min=0,
             max=2,
@@ -490,7 +490,7 @@ def flights(
         bool,
         typer.Option(
             "--carry-on",
-            help="Include carry-on bag fee in price. [currently ignored by the search transport]",
+            help="Include a carry-on bag's fee in the price.",
         ),
     ] = False,
     all_results: Annotated[

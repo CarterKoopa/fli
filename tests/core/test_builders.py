@@ -6,7 +6,7 @@ from fli.models import Airport, TripType
 # The literal travel dates below are what these assertions are about, so pin
 # the models' clock instead of letting the module start failing the day those
 # dates fall into the past.
-PINNED_TODAY = "2026-01-01"
+PINNED_TODAY = "2026-09-01"
 
 
 @pytest.fixture(autouse=True)
